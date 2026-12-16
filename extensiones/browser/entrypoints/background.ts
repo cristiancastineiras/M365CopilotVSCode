@@ -1,8 +1,8 @@
 import {
-  TOKEN_SERVER_URL,
   TOKEN_ENDPOINT_PATH,
   HEALTH_ENDPOINT_PATH,
   SIGNOUT_ENDPOINT_PATH,
+  TokenServerLocator,
   accountKind,
   isTokenUsable,
   profileFromCapture,
@@ -10,6 +10,7 @@ import {
   supersedesCapture,
   tokenStamp,
   type CopilotProfile,
+  type TokenServerHealth,
 } from "@m365copilot/core";
 import { ext } from "@/utils/api";
 import { registerHandlers } from "@/utils/messaging";
@@ -31,11 +32,45 @@ import {
   setupTokenRefresher,
 } from "@/utils/tokenRefresher";
 
+/** How long a candidate port gets to answer `/health`. */
+const HEALTH_TIMEOUT_MS = 3000;
+
 /** `syncState.lastError` when the stored token had already expired (not sent). */
 const TOKEN_EXPIRED_SYNC_ERROR = "token-expired";
 
 export default defineBackground(() => {
   logger.info("M365 Copilot Background Script loaded", { id: ext().runtime.id });
+
+  /**
+   * Dónde escucha VS Code. No siempre es el puerto de siempre: si en ese
+   * equipo está reservado (Hyper-V, WSL2 o Docker en Windows), el servidor
+   * abre uno de reserva y aquí se le encuentra preguntando a `/health`.
+   */
+  const vscode = new TokenServerLocator(async (baseUrl) => {
+    // Con límite: en un puerto de reserva puede haber otro programa que acepte
+    // la conexión y no conteste nunca, y la búsqueda se quedaría esperándole.
+    const res = await fetch(`${baseUrl}${HEALTH_ENDPOINT_PATH}`, {
+      method: "GET",
+      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+    });
+    return res.ok ? await res.json() : null;
+  });
+
+  /**
+   * `fetch` contra el servidor local. Si en el puerto conocido no contesta
+   * nadie, lo busca en los demás y repite allí; si no aparece, falla como
+   * fallaba antes (VS Code no está abierto).
+   */
+  async function fetchVSCode(path: string, init: RequestInit): Promise<Response> {
+    try {
+      return await fetch(`${vscode.url}${path}`, init);
+    } catch (error) {
+      const tried = vscode.port;
+      if (!(await vscode.locate()) || vscode.port === tried) throw error;
+      logger.info(`VS Code escucha en el puerto ${vscode.port}; se reintenta allí`);
+      return fetch(`${vscode.url}${path}`, init);
+    }
+  }
 
   // Construye un perfil completo a partir del store crudo (misma forma que el userscript).
   function buildProfile(store: any): CopilotProfile | null {
@@ -61,7 +96,7 @@ export default defineBackground(() => {
     }
 
     try {
-      const response = await fetch(`${TOKEN_SERVER_URL}${TOKEN_ENDPOINT_PATH}`, {
+      const response = await fetchVSCode(TOKEN_ENDPOINT_PATH, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(profile),
@@ -93,21 +128,12 @@ export default defineBackground(() => {
     return (await readHealth()) !== null;
   }
 
-  /** El health-check es además por donde VS Code pide cerrar la sesión. */
-  interface Health {
-    status?: string;
-    /** Cierre de sesión pedido desde VS Code y todavía sin atender. */
-    pendingSignOut?: { id?: string } | null;
-  }
-
-  async function readHealth(): Promise<Health | null> {
-    try {
-      const res = await fetch(`${TOKEN_SERVER_URL}${HEALTH_ENDPOINT_PATH}`, { method: "GET" });
-      if (!res.ok) return null;
-      return (await res.json()) as Health;
-    } catch {
-      return null;
-    }
+  /**
+   * El health-check es además por donde VS Code pide cerrar la sesión, y lo
+   * que dice en qué puerto está: se pregunta en todos los candidatos.
+   */
+  function readHealth(): Promise<TokenServerHealth | null> {
+    return vscode.locate();
   }
 
   /** Id del cierre de sesión que VS Code tiene pendiente, si hay alguno. */
@@ -125,7 +151,7 @@ export default defineBackground(() => {
    */
   async function reportSignOutToVSCode(id: string | null, report: HardResetReport): Promise<void> {
     try {
-      await fetch(`${TOKEN_SERVER_URL}${SIGNOUT_ENDPOINT_PATH}`, {
+      await fetchVSCode(SIGNOUT_ENDPOINT_PATH, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, report }),

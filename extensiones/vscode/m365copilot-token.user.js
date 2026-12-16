@@ -42,10 +42,49 @@
 	* token deja de sincronizarse silenciosamente (exactamente el bug que había
 	* cuando el navegador apuntaba a 39283/profile y el servidor escuchaba en
 	* 51827/token). Manténlo aquí y consúmelo desde ambos lados.
+	*
+	* `TOKEN_SERVER_PORT` es el puerto de siempre y el primero que se prueba; no
+	* es el único (ver `TOKEN_SERVER_PORTS`).
 	*/
 	const TOKEN_SERVER_HOST = "localhost";
 	const TOKEN_SERVER_PORT = 51827;
 	const TOKEN_SERVER_URL = `http://${TOKEN_SERVER_HOST}:${TOKEN_SERVER_PORT}`;
+	/**
+	* Puertos en los que puede escuchar el servidor local, por orden de
+	* preferencia: el de siempre y dos de reserva.
+	*
+	* El de siempre cae dentro del rango dinámico de Windows (49152-65535), del
+	* que Hyper-V, WSL2 y Docker reservan bloques al azar en cada arranque
+	* (`netsh interface ipv4 show excludedportrange protocol=tcp`). Si le toca,
+	* `listen` falla con `EACCES` y no hay nada que el usuario pueda configurar.
+	* Los de reserva quedan por debajo de ese rango. El servidor usa el primero
+	* que consigue abrir y el navegador lo encuentra preguntando a `/health` en
+	* todos (ver `TokenServerLocator` en sync.ts).
+	*/
+	const TOKEN_SERVER_PORTS = [
+		TOKEN_SERVER_PORT,
+		41827,
+		31827
+	];
+	/** URL base del servidor local en uno de sus puertos. */
+	function tokenServerUrl(port = TOKEN_SERVER_PORT) {
+		return `http://${TOKEN_SERVER_HOST}:${port}`;
+	}
+	/**
+	* Prefijo del campo `service` con el que contesta `/health` cualquier cliente
+	* de este proyecto (`m365-copilot-vscode`, `m365-copilot-tui`).
+	*/
+	const TOKEN_SERVER_SERVICE_PREFIX = "m365-copilot";
+	/**
+	* ¿Es la respuesta de `/health` de uno de los nuestros? Con varios puertos
+	* candidatos, que algo conteste en uno de ellos ya no basta: otro programa
+	* puede estar usándolo, y a ése no hay que mandarle el token.
+	*/
+	function isTokenServerHealth(payload) {
+		if (!payload || typeof payload !== "object") return false;
+		const service = payload.service;
+		return typeof service === "string" && service.startsWith(TOKEN_SERVER_SERVICE_PREFIX);
+	}
 	/** Ruta donde el servidor de VS Code recibe el perfil/token (POST). */
 	const TOKEN_ENDPOINT_PATH = "/token";
 	/** Ruta de health-check para saber si VS Code está escuchando (GET). */
@@ -375,6 +414,48 @@
 	}
 
 //#endregion
+//#region \0@oxc-project+runtime@0.154.0/helpers/esm/typeof.js
+	function _typeof(o) {
+		"@babel/helpers - typeof";
+		return _typeof = "function" == typeof Symbol && "symbol" == typeof Symbol.iterator ? function(o) {
+			return typeof o;
+		} : function(o) {
+			return o && "function" == typeof Symbol && o.constructor === Symbol && o !== Symbol.prototype ? "symbol" : typeof o;
+		}, _typeof(o);
+	}
+
+//#endregion
+//#region \0@oxc-project+runtime@0.154.0/helpers/esm/toPrimitive.js
+	function toPrimitive(t, r) {
+		if ("object" != _typeof(t) || !t) return t;
+		var e = t[Symbol.toPrimitive];
+		if (void 0 !== e) {
+			var i = e.call(t, r || "default");
+			if ("object" != _typeof(i)) return i;
+			throw new TypeError("@@toPrimitive must return a primitive value.");
+		}
+		return ("string" === r ? String : Number)(t);
+	}
+
+//#endregion
+//#region \0@oxc-project+runtime@0.154.0/helpers/esm/toPropertyKey.js
+	function toPropertyKey(t) {
+		var i = toPrimitive(t, "string");
+		return "symbol" == _typeof(i) ? i : i + "";
+	}
+
+//#endregion
+//#region \0@oxc-project+runtime@0.154.0/helpers/esm/defineProperty.js
+	function _defineProperty(e, r, t) {
+		return (r = toPropertyKey(r)) in e ? Object.defineProperty(e, r, {
+			value: t,
+			enumerable: !0,
+			configurable: !0,
+			writable: !0
+		}) : e[r] = t, e;
+	}
+
+//#endregion
 //#region ../../packages/core/dist/sync.js
 /**
 	* Lo que distingue al token guardado para saber si VS Code ya lo tiene: su
@@ -407,6 +488,70 @@
 		if (context.syncedTokenExp === null) return true;
 		if (context.currentTokenExp === null) return true;
 		return context.currentTokenExp !== context.syncedTokenExp;
+	}
+	/**
+	* Dónde está escuchando el servidor local de VS Code. Compartido por el
+	* background de la extensión de navegador y por el userscript.
+	*
+	* El servidor usa el primer puerto de `TOKEN_SERVER_PORTS` que consigue abrir,
+	* así que el navegador no puede darlo por sabido: empieza por el de siempre y,
+	* cuando ahí no contesta nadie, pregunta a `/health` en todos a la vez y se
+	* queda con el que responda como uno de los nuestros. El token sólo se envía a
+	* un puerto de reserva después de esa comprobación.
+	*
+	* Sin dependencias del entorno: quien lo usa aporta cómo leer `/health`
+	* (`fetch` en la extensión, `GM_xmlhttpRequest` en el userscript).
+	*/
+	var TokenServerLocator = class {
+		/**
+		* @param readHealth lee `/health` en esa URL base y devuelve el JSON, o
+		* null (o un rechazo) si ahí no contesta nadie.
+		*/
+		constructor(readHealth, ports = TOKEN_SERVER_PORTS) {
+			_defineProperty(this, "readHealth", void 0);
+			_defineProperty(this, "ports", void 0);
+			_defineProperty(this, "current", TOKEN_SERVER_PORT);
+			this.readHealth = readHealth;
+			this.ports = ports;
+		}
+		/** Puerto donde contestó por última vez (el de siempre hasta entonces). */
+		get port() {
+			return this.current;
+		}
+		/** URL base a la que enviar ahora. */
+		get url() {
+			return tokenServerUrl(this.current);
+		}
+		/**
+		* Busca el servidor en todos los puertos a la vez y recuerda dónde está.
+		* Devuelve su `/health`, o null si no escucha en ninguno (y entonces no
+		* cambia de puerto: lo normal es que VS Code esté cerrado).
+		*/
+		async locate() {
+			const found = await firstFound(this.ports.map(async (port) => {
+				const health = await this.readHealth(tokenServerUrl(port));
+				return isTokenServerHealth(health) ? {
+					port,
+					health
+				} : null;
+			}));
+			if (!found) return null;
+			this.current = found.port;
+			return found.health;
+		}
+	};
+	/** La primera promesa que da un valor; null si ninguna lo da. */
+	function firstFound(attempts) {
+		return new Promise((resolve) => {
+			let pending = attempts.length;
+			if (pending === 0) resolve(null);
+			const settle = (value) => {
+				pending -= 1;
+				if (value !== null) resolve(value);
+				else if (pending === 0) resolve(null);
+			};
+			for (const attempt of attempts) attempt.then(settle, () => settle(null));
+		});
 	}
 
 //#endregion
@@ -919,23 +1064,56 @@
 			} catch {}
 		}
 	}
-	function request(method, path, body) {
+	const NO_REPLY = {
+		status: 0,
+		text: ""
+	};
+	function request(method, url, body) {
 		return new Promise((resolve) => {
 			try {
 				GM_xmlhttpRequest({
 					method,
-					url: `${TOKEN_SERVER_URL}${path}`,
+					url,
 					headers: body ? { "Content-Type": "application/json" } : void 0,
 					data: body,
 					timeout: REQUEST_TIMEOUT_MS,
-					onload: (response) => resolve(response.status),
-					onerror: () => resolve(0),
-					ontimeout: () => resolve(0)
+					onload: (response) => resolve({
+						status: response.status,
+						text: response.responseText ?? ""
+					}),
+					onerror: () => resolve(NO_REPLY),
+					ontimeout: () => resolve(NO_REPLY)
 				});
 			} catch {
-				resolve(0);
+				resolve(NO_REPLY);
 			}
 		});
+	}
+	/**
+	* Where VS Code listens. Not always the usual port: when that one is reserved
+	* on the machine (Hyper-V, WSL2 or Docker on Windows) the server opens a
+	* fallback one, and `/health` on each candidate says which.
+	*/
+	const server = new TokenServerLocator(async (baseUrl) => {
+		const reply = await request("GET", `${baseUrl}${HEALTH_ENDPOINT_PATH}`);
+		if (reply.status < 200 || reply.status >= 300) return null;
+		try {
+			return JSON.parse(reply.text);
+		} catch {
+			return null;
+		}
+	});
+	/**
+	* Posts the profile to VS Code. When nobody answers at the known port, looks
+	* for the server on the others and posts there; the token only goes to a
+	* fallback port that identified itself as VS Code.
+	*/
+	async function postProfile(body) {
+		const first = await request("POST", `${server.url}${TOKEN_ENDPOINT_PATH}`, body);
+		if (first.status !== 0) return first.status;
+		const tried = server.port;
+		if (!await server.locate() || server.port === tried) return 0;
+		return (await request("POST", `${server.url}${TOKEN_ENDPOINT_PATH}`, body)).status;
 	}
 	let syncing = false;
 	/**
@@ -970,7 +1148,7 @@
 		syncing = true;
 		writeSync({ lastSyncAttemptAt: now });
 		try {
-			const status = await request("POST", TOKEN_ENDPOINT_PATH, JSON.stringify(profile));
+			const status = await postProfile(JSON.stringify(profile));
 			if (status >= 200 && status < 300) {
 				writeSync({
 					syncedTokenExp: tokenStamp(store),
@@ -990,8 +1168,7 @@
 		}
 	}
 	async function checkHealth() {
-		const status = await request("GET", HEALTH_ENDPOINT_PATH);
-		const reachable = status >= 200 && status < 300;
+		const reachable = await server.locate() !== null;
 		if (readSync().vscodeReachable !== reachable) writeSync({ vscodeReachable: reachable });
 		if (reachable) await syncToVSCode();
 	}

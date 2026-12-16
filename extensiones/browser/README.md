@@ -14,6 +14,9 @@ sync with VS Code, so you never copy and paste a token by hand.
   (WebSocket URL, request headers and the MSAL cache).
 - **Sync:** the background sends it to the VS Code extension's local server
   (`http://localhost:51827/token`) and resends it when VS Code starts later.
+  If VS Code could not open that port (Windows reserves port ranges for
+  Hyper-V, WSL2 and Docker), it listens on `41827` or `31827` instead, and the
+  background finds it by asking `/health` on the three ports.
 - **Renewal:** about 12 minutes before the token expires it asks the M365 tab
   for a fresh one, then reloads that tab, then opens one in the background if
   there is none — with back-off, and a red badge when you have to sign in.
