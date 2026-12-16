@@ -6,10 +6,57 @@
  * token deja de sincronizarse silenciosamente (exactamente el bug que había
  * cuando el navegador apuntaba a 39283/profile y el servidor escuchaba en
  * 51827/token). Manténlo aquí y consúmelo desde ambos lados.
+ *
+ * `TOKEN_SERVER_PORT` es el puerto de siempre y el primero que se prueba; no
+ * es el único (ver `TOKEN_SERVER_PORTS`).
  */
 export const TOKEN_SERVER_HOST = "localhost";
 export const TOKEN_SERVER_PORT = 51827;
 export const TOKEN_SERVER_URL = `http://${TOKEN_SERVER_HOST}:${TOKEN_SERVER_PORT}`;
+
+/**
+ * Puertos en los que puede escuchar el servidor local, por orden de
+ * preferencia: el de siempre y dos de reserva.
+ *
+ * El de siempre cae dentro del rango dinámico de Windows (49152-65535), del
+ * que Hyper-V, WSL2 y Docker reservan bloques al azar en cada arranque
+ * (`netsh interface ipv4 show excludedportrange protocol=tcp`). Si le toca,
+ * `listen` falla con `EACCES` y no hay nada que el usuario pueda configurar.
+ * Los de reserva quedan por debajo de ese rango. El servidor usa el primero
+ * que consigue abrir y el navegador lo encuentra preguntando a `/health` en
+ * todos (ver `TokenServerLocator` en sync.ts).
+ */
+export const TOKEN_SERVER_PORTS: readonly number[] = [TOKEN_SERVER_PORT, 41827, 31827];
+
+/** URL base del servidor local en uno de sus puertos. */
+export function tokenServerUrl(port: number = TOKEN_SERVER_PORT): string {
+  return `http://${TOKEN_SERVER_HOST}:${port}`;
+}
+
+/**
+ * Prefijo del campo `service` con el que contesta `/health` cualquier cliente
+ * de este proyecto (`m365-copilot-vscode`, `m365-copilot-tui`).
+ */
+export const TOKEN_SERVER_SERVICE_PREFIX = "m365-copilot";
+
+/** Lo que contesta `/health`. */
+export interface TokenServerHealth {
+  readonly status?: string;
+  readonly service: string;
+  /** Cierre de sesión pedido desde VS Code y todavía sin atender. */
+  readonly pendingSignOut?: { readonly id?: string } | null;
+}
+
+/**
+ * ¿Es la respuesta de `/health` de uno de los nuestros? Con varios puertos
+ * candidatos, que algo conteste en uno de ellos ya no basta: otro programa
+ * puede estar usándolo, y a ése no hay que mandarle el token.
+ */
+export function isTokenServerHealth(payload: unknown): payload is TokenServerHealth {
+  if (!payload || typeof payload !== "object") return false;
+  const service = (payload as { service?: unknown }).service;
+  return typeof service === "string" && service.startsWith(TOKEN_SERVER_SERVICE_PREFIX);
+}
 
 /** Ruta donde el servidor de VS Code recibe el perfil/token (POST). */
 export const TOKEN_ENDPOINT_PATH = "/token";

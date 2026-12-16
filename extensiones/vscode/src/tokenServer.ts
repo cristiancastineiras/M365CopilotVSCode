@@ -5,10 +5,16 @@ import {
   HEALTH_ENDPOINT_PATH,
   SIGNOUT_ENDPOINT_PATH,
   TOKEN_ENDPOINT_PATH,
-  TOKEN_SERVER_PORT,
+  TOKEN_SERVER_PORTS,
   type SignOutReport,
 } from "@m365copilot/core";
-import { type CopilotProfile, debug, isDeepDebug, log } from "@m365copilot/core/bizchat";
+import {
+  type CopilotProfile,
+  debug,
+  isDeepDebug,
+  listenOnTokenServerPort,
+  log,
+} from "@m365copilot/core/bizchat";
 import type { ProfileStore } from "./secrets";
 import { t } from "./i18n";
 
@@ -104,7 +110,12 @@ export interface SignOutOutcome {
  */
 export class TokenAutoRefreshServer implements vscode.Disposable {
   private server: http.Server | null = null;
-  private readonly port = TOKEN_SERVER_PORT; // Puerto fijo local para el userscript
+  /**
+   * Puerto en el que acabó escuchando, o null si no escucha. No es fijo: el
+   * de siempre puede estar reservado por Windows (Hyper-V, WSL2, Docker), y
+   * entonces se usa uno de reserva que el navegador encuentra por `/health`.
+   */
+  private port: number | null = null;
   private pendingSignOut: PendingSignOut | null = null;
   private readonly signedOut = new vscode.EventEmitter<SignOutOutcome>();
   /** Se dispara cuando el navegador confirma que ya cerró la sesión. */
@@ -149,7 +160,7 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
   start(): void {
     if (this.server) return;
 
-    this.server = http.createServer(async (req, res) => {
+    const server = http.createServer(async (req, res) => {
       traceRequest(req, res);
       // GM_xmlhttpRequest (el que usa el userscript) no está sujeto a CORS y
       // normalmente no manda `Origin`, así que esas peticiones legítimas no
@@ -251,17 +262,39 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
       respond(res, 404);
     });
 
-    this.server.listen(this.port, "localhost", () => {
-      log(t("log.server.listening", this.port));
-    });
+    this.server = server;
+    void this.listen(server);
+  }
 
-    this.server.on("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "EADDRINUSE") {
-        log(t("log.server.portInUse", this.port));
-      } else {
-        log(t("log.server.error", error.message));
-      }
-    });
+  /**
+   * Abre el primer puerto disponible y deja dicho en el registro qué pasó con
+   * cada uno: es lo único que ve quien intenta entender por qué el navegador
+   * dice que VS Code no contesta.
+   */
+  private async listen(server: http.Server): Promise<void> {
+    const result = await listenOnTokenServerPort(server);
+    // `dispose()` llegó mientras se abría: no dejar un puerto escuchando.
+    if (this.server !== server) {
+      if (result.state === "listening") server.close();
+      return;
+    }
+
+    for (const skipped of result.skipped) {
+      log(t("log.server.portSkipped", skipped.port, skipped.code));
+      debug("http", `port ${skipped.port} could not be opened`, skipped);
+    }
+
+    if (result.state === "listening") {
+      this.port = result.port;
+      server.on("error", (error: Error) => log(t("log.server.error", error.message)));
+      log(t("log.server.listening", result.port));
+      if (result.skipped.length > 0) log(t("log.server.fallback", result.port));
+    } else if (result.state === "owned") {
+      log(t("log.server.portInUse", result.port));
+      debug("http", `port ${result.port} belongs to ${result.service}`);
+    } else {
+      log(t("log.server.noPort", TOKEN_SERVER_PORTS.join(", ")));
+    }
   }
 
   /**
@@ -295,9 +328,11 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
   dispose(): void {
     this.signedOut.dispose();
     if (this.server) {
+      const listening = this.port !== null;
       this.server.close();
       this.server = null;
-      log(t("log.server.stopped"));
+      this.port = null;
+      if (listening) log(t("log.server.stopped"));
     }
   }
 }

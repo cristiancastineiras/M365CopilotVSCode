@@ -89,7 +89,18 @@ import {
   translate,
   translateIn,
   setLocale as setCoreLocale,
+  listenOnTokenServerPort,
+  tokenServerOwner,
 } from "@m365copilot/core/bizchat";
+import {
+  TOKEN_SERVER_PORT,
+  TOKEN_SERVER_PORTS,
+  TOKEN_SERVER_URL,
+  TokenServerLocator,
+  isTokenServerHealth,
+  tokenServerUrl,
+} from "@m365copilot/core";
+import { EventEmitter } from "node:events";
 import { en as appEn } from "../src/locales/en.ts";
 import { es as appEs } from "../src/locales/es.ts";
 import { buildWebSearchPrompt, formatWebResult, sourcesMarkdown } from "../src/webSearchPrompt.ts";
@@ -6969,6 +6980,243 @@ async function testDeepDebugTraceOfATurn() {
   );
 }
 
+// ---- local server: fallback ports ---------------------------------------
+
+/** A real local server; `health` is what it answers on `/health` (null = 404). */
+function startLocalServer(health: unknown): Promise<{ port: number; close: () => void }> {
+  return new Promise((resolve) => {
+    const server = http.createServer((request, response) => {
+      if (health !== null && request.url === "/health") {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify(health));
+      } else response.writeHead(404).end();
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      resolve({
+        port: typeof address === "object" && address ? address.port : 0,
+        close: () => {
+          server.close();
+          server.closeAllConnections();
+        },
+      });
+    });
+  });
+}
+
+/** A port nothing listens on: one the system just handed out, released. */
+async function freePort(): Promise<number> {
+  const taken = await startLocalServer(null);
+  taken.close();
+  return taken.port;
+}
+
+/**
+ * Stands in for `http.Server` where the failure cannot be provoked for real:
+ * `EACCES` on a port Windows reserved (Hyper-V, WSL2, Docker).
+ */
+function fakeServer(outcome: (port: number) => string | null) {
+  const emitter = new EventEmitter();
+  const attempts: number[] = [];
+  const server = Object.assign(emitter, {
+    listen(port: number) {
+      attempts.push(port);
+      const code = outcome(port);
+      queueMicrotask(() => {
+        if (code === null) emitter.emit("listening");
+        else emitter.emit("error", Object.assign(new Error(`listen ${code}`), { code }));
+      });
+      return server;
+    },
+  });
+  return { server: server as unknown as http.Server, attempts, emitter };
+}
+
+async function testTokenServerPortFallback() {
+  // The contract both sides share: the usual port first, the fallbacks below
+  // Windows' dynamic range, where Hyper-V reserves its blocks.
+  assert.equal(TOKEN_SERVER_PORTS[0], TOKEN_SERVER_PORT);
+  assert.equal(new Set(TOKEN_SERVER_PORTS).size, TOKEN_SERVER_PORTS.length);
+  assert.ok(TOKEN_SERVER_PORTS.length >= 2, "at least one fallback port");
+  for (const port of TOKEN_SERVER_PORTS.slice(1))
+    assert.ok(port > 1024 && port < 49152, `fallback port ${port} outside the dynamic range`);
+  assert.equal(tokenServerUrl(), TOKEN_SERVER_URL);
+  assert.equal(tokenServerUrl(41827), "http://localhost:41827");
+
+  assert.equal(isTokenServerHealth({ status: "ok", service: "m365-copilot-vscode" }), true);
+  assert.equal(isTokenServerHealth({ status: "ok", service: "m365-copilot-tui" }), true);
+  for (const foreign of [null, "ok", {}, { status: "ok" }, { service: 7 }, { service: "nginx" }])
+    assert.equal(isTokenServerHealth(foreign), false);
+
+  // The usual port opens: nothing else is tried.
+  let fake = fakeServer(() => null);
+  assert.deepEqual(await listenOnTokenServerPort(fake.server, { ports: [1, 2, 3] }), {
+    state: "listening",
+    port: 1,
+    skipped: [],
+  });
+  assert.deepEqual(fake.attempts, [1]);
+  assert.equal(fake.emitter.listenerCount("error"), 0, "no listener left behind");
+  assert.equal(fake.emitter.listenerCount("listening"), 0);
+
+  // Reserved by Windows (EACCES): the next one, and the log can say why.
+  fake = fakeServer((port) => (port === 1 ? "EACCES" : null));
+  let result = await listenOnTokenServerPort(fake.server, { ports: [1, 2, 3] });
+  assert.equal(result.state, "listening");
+  assert.equal(result.state === "listening" && result.port, 2);
+  assert.deepEqual(
+    result.skipped.map(({ port, code }) => ({ port, code })),
+    [{ port: 1, code: "EACCES" }],
+  );
+  assert.deepEqual(fake.attempts, [1, 2]);
+
+  // None can be opened: it says so instead of throwing.
+  fake = fakeServer(() => "EACCES");
+  result = await listenOnTokenServerPort(fake.server, { ports: [1, 2, 3] });
+  assert.equal(result.state, "unavailable");
+  assert.deepEqual(
+    result.skipped.map(({ port }) => port),
+    [1, 2, 3],
+  );
+
+  // Taken by another client of this project: the receiver already exists, so
+  // this one stays out instead of opening a second port nobody would look at.
+  const asked: { port: number; host: string }[] = [];
+  fake = fakeServer((port) => (port === 1 ? "EADDRINUSE" : null));
+  result = await listenOnTokenServerPort(fake.server, {
+    ports: [1, 2, 3],
+    host: "localhost",
+    ownerOf: async (port, host) => {
+      asked.push({ port, host });
+      return "m365-copilot-vscode";
+    },
+  });
+  assert.deepEqual(result, {
+    state: "owned",
+    port: 1,
+    service: "m365-copilot-vscode",
+    skipped: [],
+  });
+  assert.deepEqual(fake.attempts, [1]);
+  assert.deepEqual(asked, [{ port: 1, host: "localhost" }]);
+
+  // Taken by some other program: that port is lost, the next one is used.
+  fake = fakeServer((port) => (port === 1 ? "EADDRINUSE" : null));
+  result = await listenOnTokenServerPort(fake.server, {
+    ports: [1, 2, 3],
+    ownerOf: async () => null,
+  });
+  assert.equal(result.state === "listening" && result.port, 2);
+  assert.deepEqual(
+    result.skipped.map(({ port, code }) => ({ port, code })),
+    [{ port: 1, code: "EADDRINUSE" }],
+  );
+
+  // The same two cases against real sockets, with the real `/health` probe.
+  const ours = await startLocalServer({ status: "ok", service: "m365-copilot-tui" });
+  const foreign = await startLocalServer({ status: "ok" });
+  const silent = await startLocalServer(null);
+  const free = await freePort();
+  try {
+    assert.equal(await tokenServerOwner(ours.port, "127.0.0.1"), "m365-copilot-tui");
+    assert.equal(await tokenServerOwner(foreign.port, "127.0.0.1"), null);
+    assert.equal(await tokenServerOwner(silent.port, "127.0.0.1"), null);
+    assert.equal(await tokenServerOwner(free, "127.0.0.1"), null, "nobody there");
+
+    const second = http.createServer();
+    const owned = await listenOnTokenServerPort(second, {
+      host: "127.0.0.1",
+      ports: [ours.port, free],
+    });
+    assert.equal(owned.state, "owned");
+    assert.equal(owned.state === "owned" && owned.service, "m365-copilot-tui");
+    assert.equal(second.listening, false);
+
+    const third = http.createServer();
+    const moved = await listenOnTokenServerPort(third, {
+      host: "127.0.0.1",
+      ports: [foreign.port, silent.port, free],
+    });
+    try {
+      assert.equal(moved.state === "listening" && moved.port, free);
+      assert.deepEqual(
+        moved.skipped.map(({ port, code }) => ({ port, code })),
+        [
+          { port: foreign.port, code: "EADDRINUSE" },
+          { port: silent.port, code: "EADDRINUSE" },
+        ],
+      );
+      assert.equal(third.listening, true);
+    } finally {
+      third.close();
+    }
+  } finally {
+    ours.close();
+    foreign.close();
+    silent.close();
+  }
+  console.log(
+    "  ✓ servidor local: usa un puerto de reserva si el habitual está reservado u ocupado por otro programa",
+  );
+}
+
+async function testTokenServerLocator() {
+  const vscode = { status: "ok", service: "m365-copilot-vscode", pendingSignOut: { id: "abc" } };
+  const asked: string[] = [];
+  const locatorFor = (answers: Record<number, unknown>) => {
+    asked.length = 0;
+    return new TokenServerLocator(async (baseUrl) => {
+      asked.push(baseUrl);
+      const port = Number(new URL(baseUrl).port);
+      if (!(port in answers)) throw new TypeError("Failed to fetch");
+      return answers[port];
+    });
+  };
+
+  // Until told otherwise it is where it always was.
+  let locator = locatorFor({});
+  assert.equal(locator.port, TOKEN_SERVER_PORT);
+  assert.equal(locator.url, TOKEN_SERVER_URL);
+
+  // VS Code closed: nothing found, and it does not move.
+  assert.equal(await locator.locate(), null);
+  assert.equal(locator.port, TOKEN_SERVER_PORT);
+  assert.deepEqual(
+    [...asked].sort(),
+    TOKEN_SERVER_PORTS.map((port) => tokenServerUrl(port)).sort(),
+  );
+
+  // On the usual port.
+  locator = locatorFor({ [TOKEN_SERVER_PORT]: vscode });
+  assert.deepEqual(await locator.locate(), vscode);
+  assert.equal(locator.port, TOKEN_SERVER_PORT);
+
+  // On a fallback port: found, remembered, and its health handed over (the
+  // pending sign-out travels in it).
+  const fallback = TOKEN_SERVER_PORTS[TOKEN_SERVER_PORTS.length - 1];
+  locator = locatorFor({ [fallback]: vscode });
+  assert.deepEqual(await locator.locate(), vscode);
+  assert.equal(locator.port, fallback);
+  assert.equal(locator.url, `http://localhost:${fallback}`);
+
+  // Another program answers on a candidate port: it is not the server, so the
+  // token must not be sent there.
+  locator = locatorFor({ [TOKEN_SERVER_PORT]: { status: "ok" }, [fallback]: null });
+  assert.equal(await locator.locate(), null);
+  assert.equal(locator.port, TOKEN_SERVER_PORT);
+  locator = locatorFor({ [TOKEN_SERVER_PORT]: { status: "ok" }, [fallback]: vscode });
+  assert.deepEqual(await locator.locate(), vscode);
+  assert.equal(locator.port, fallback);
+
+  // A candidate that never answers does not hold the search up.
+  locator = new TokenServerLocator((baseUrl) =>
+    baseUrl === tokenServerUrl(fallback) ? Promise.resolve(vscode) : new Promise(() => {}),
+  );
+  assert.deepEqual(await locator.locate(), vscode);
+  assert.equal(locator.port, fallback);
+  console.log("  ✓ el navegador encuentra el servidor local en el puerto en el que esté");
+}
+
 async function main() {
   // The assertions below were written against the Spanish catalog (the
   // extension's original language); the i18n tests switch locale themselves
@@ -7063,6 +7311,9 @@ async function main() {
   testWebHelpers();
   await testWebTurn();
   await testInvocationLocale();
+  console.log("local server");
+  await testTokenServerPortFallback();
+  await testTokenServerLocator();
   console.log("logger / deep debug");
   testLoggerRedaction();
   testDeepDebugGate();

@@ -252,6 +252,11 @@ export const en = {
   "log.autoCommit": "auto-commit {0}: {1}",
   "log.server.listening": "✅ Auto-refresh server listening on http://localhost:{0}",
   "log.server.portInUse": "⚠️ Port {0} already in use. The auto-refresh server is not available.",
+  "log.server.portSkipped": "⚠️ Port {0} could not be opened ({1}); trying the next one",
+  "log.server.fallback":
+    "ℹ️ Using fallback port {0}: the usual one is reserved or taken on this machine (on Windows, Hyper-V, WSL2 and Docker reserve port ranges). The browser extension and the userscript find it by themselves from the version that added fallback ports; update them if they say VS Code is not answering.",
+  "log.server.noPort":
+    "❌ The auto-refresh server could not open any of its ports ({0}). The browser cannot send the token: paste it with “Paste profile or token” instead.",
   "log.server.error": "❌ Auto-refresh server error: {0}",
   "log.server.stopped": "🔌 Auto-refresh server stopped",
   "log.server.originRejected": "⚠️ Request to {0} rejected: origin not allowed ({1})",

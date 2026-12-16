@@ -792,6 +792,11 @@ VS Code es otra extensión:
   y únicamente se envía a los endpoints de Microsoft. El servidor local que lo
   recibe del navegador (`localhost:51827`) sólo acepta los orígenes de
   M365/Office y la extensión de navegador.
+- Cuando el puerto 51827 no se puede abrir — en Windows, Hyper-V, WSL2 y Docker
+  reservan rangos de puertos al azar en cada arranque, y entonces `listen`
+  falla con `EACCES` — el servidor local pasa al `41827` y después al `31827`.
+  El registro dice qué puerto está usando, y la extensión de navegador y el
+  userscript lo encuentran solos (preguntan a `/health` en los tres puertos).
 - La herramienta **nativa** de mensaje de commit depende de la extensión Git
   integrada de VS Code y de que haya algún modelo de chat disponible para
   `git.generateCommitMessage`; si no lo hay, devuelve el diff para que el modelo

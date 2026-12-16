@@ -756,6 +756,11 @@ extension for VS Code:
   and is only sent to Microsoft endpoints. The local server that receives it
   from the browser (`localhost:51827`) only accepts the M365/Office origins and
   the browser extension.
+- When port 51827 cannot be opened — on Windows, Hyper-V, WSL2 and Docker
+  reserve random port ranges on every boot, and `listen` then fails with
+  `EACCES` — the local server falls back to `41827` and then `31827`. The log
+  says which port it is using, and the browser extension and the userscript
+  find it by themselves (they ask `/health` on the three ports).
 - The **native** commit-message tool depends on VS Code's built-in Git extension
   and on some chat model being available to `git.generateCommitMessage`; if
   none is, the tool returns the diff for the model to write the message itself.

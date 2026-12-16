@@ -9,6 +9,7 @@
  * free of Node-only code, while this layer needs `ws` and `node:crypto`.
  *
  *   client          the WebSocket client: turns, streaming, errors, retries
+ *   localServer     opening the local server the browser pushes the token to
  *   toolProtocol    the text protocol that lets the model call tools
  *   toolCatalog     the tool list a turn offers, with the hints the model reads
  *   modelCatalog    which models (tones) exist and how they are labelled
@@ -19,6 +20,7 @@
  *   i18n            the messages of this layer and the engine apps build on
  */
 export * from "./client";
+export * from "./localServer";
 export * from "./logger";
 export * from "./modelCatalog";
 export * from "./profile";

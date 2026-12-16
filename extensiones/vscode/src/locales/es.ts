@@ -260,6 +260,11 @@ export const es: Record<keyof typeof en, string> = {
   "log.server.listening": "✅ Servidor de auto-renovación escuchando en http://localhost:{0}",
   "log.server.portInUse":
     "⚠️ Puerto {0} ya en uso. El servidor de auto-renovación no está disponible.",
+  "log.server.portSkipped": "⚠️ No se pudo abrir el puerto {0} ({1}); se prueba el siguiente",
+  "log.server.fallback":
+    "ℹ️ Usando el puerto de reserva {0}: el habitual está reservado u ocupado en este equipo (en Windows, Hyper-V, WSL2 y Docker reservan rangos de puertos). La extensión de navegador y el userscript lo encuentran solos desde la versión que añadió los puertos de reserva; actualízalos si dicen que VS Code no contesta.",
+  "log.server.noPort":
+    "❌ El servidor de auto-renovación no pudo abrir ninguno de sus puertos ({0}). El navegador no puede enviar el token: pégalo con «Pegar perfil o token».",
   "log.server.error": "❌ Error en servidor de auto-renovación: {0}",
   "log.server.stopped": "🔌 Servidor de auto-renovación detenido",
   "log.server.originRejected": "⚠️ Solicitud a {0} rechazada: origen no permitido ({1})",

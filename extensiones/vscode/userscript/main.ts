@@ -22,7 +22,7 @@ import {
   M365_CHAT_URL,
   SCAN_MISSING_MS,
   TOKEN_ENDPOINT_PATH,
-  TOKEN_SERVER_URL,
+  TokenServerLocator,
   acceptToken,
   accountKind,
   connectionArtSvg,
@@ -377,23 +377,60 @@ function scanStorages(): void {
 
 // ------------------------------------------------------------------ sync with VS Code
 
-function request(method: "GET" | "POST", path: string, body?: string): Promise<number> {
+/** What VS Code answered; status 0 when nothing did. */
+interface Reply {
+  readonly status: number;
+  readonly text: string;
+}
+
+const NO_REPLY: Reply = { status: 0, text: "" };
+
+function request(method: "GET" | "POST", url: string, body?: string): Promise<Reply> {
   return new Promise((resolve) => {
     try {
       GM_xmlhttpRequest({
         method,
-        url: `${TOKEN_SERVER_URL}${path}`,
+        url,
         headers: body ? { "Content-Type": "application/json" } : undefined,
         data: body,
         timeout: REQUEST_TIMEOUT_MS,
-        onload: (response) => resolve(response.status),
-        onerror: () => resolve(0),
-        ontimeout: () => resolve(0),
+        onload: (response) =>
+          resolve({ status: response.status, text: response.responseText ?? "" }),
+        onerror: () => resolve(NO_REPLY),
+        ontimeout: () => resolve(NO_REPLY),
       });
     } catch {
-      resolve(0);
+      resolve(NO_REPLY);
     }
   });
+}
+
+/**
+ * Where VS Code listens. Not always the usual port: when that one is reserved
+ * on the machine (Hyper-V, WSL2 or Docker on Windows) the server opens a
+ * fallback one, and `/health` on each candidate says which.
+ */
+const server = new TokenServerLocator(async (baseUrl) => {
+  const reply = await request("GET", `${baseUrl}${HEALTH_ENDPOINT_PATH}`);
+  if (reply.status < 200 || reply.status >= 300) return null;
+  try {
+    return JSON.parse(reply.text) as unknown;
+  } catch {
+    return null;
+  }
+});
+
+/**
+ * Posts the profile to VS Code. When nobody answers at the known port, looks
+ * for the server on the others and posts there; the token only goes to a
+ * fallback port that identified itself as VS Code.
+ */
+async function postProfile(body: string): Promise<number> {
+  const first = await request("POST", `${server.url}${TOKEN_ENDPOINT_PATH}`, body);
+  if (first.status !== 0) return first.status;
+  const tried = server.port;
+  if (!(await server.locate()) || server.port === tried) return 0;
+  return (await request("POST", `${server.url}${TOKEN_ENDPOINT_PATH}`, body)).status;
 }
 
 let syncing = false;
@@ -437,7 +474,7 @@ async function syncToVSCode(force = false): Promise<boolean> {
   syncing = true;
   writeSync({ lastSyncAttemptAt: now });
   try {
-    const status = await request("POST", TOKEN_ENDPOINT_PATH, JSON.stringify(profile));
+    const status = await postProfile(JSON.stringify(profile));
     if (status >= 200 && status < 300) {
       writeSync({
         syncedTokenExp: tokenStamp(store),
@@ -458,8 +495,7 @@ async function syncToVSCode(force = false): Promise<boolean> {
 }
 
 async function checkHealth(): Promise<void> {
-  const status = await request("GET", HEALTH_ENDPOINT_PATH);
-  const reachable = status >= 200 && status < 300;
+  const reachable = (await server.locate()) !== null;
   if (readSync().vscodeReachable !== reachable) writeSync({ vscodeReachable: reachable });
   if (reachable) await syncToVSCode();
 }
