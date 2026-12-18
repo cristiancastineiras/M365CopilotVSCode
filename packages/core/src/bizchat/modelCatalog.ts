@@ -366,8 +366,11 @@ export function mergeModels(sources: ModelSources): CatalogModel[] {
             : {}),
     });
   };
+  // The account menu is authoritative for the tones it lists, but it must
+  // never hide the built-in catalog: a partial or stale menu previously
+  // replaced the builtins entirely, so only "auto" survived.
   if (sources.account) for (const entry of sources.account) add(entry.tone, "account", entry);
-  else for (const tone of BUILTIN_BY_TONE.keys()) add(tone, "builtin");
+  for (const tone of BUILTIN_BY_TONE.keys()) add(tone, "builtin");
   for (const entry of sources.custom) add(entry.tone, "custom", entry);
   return [BUILTIN_MODELS[0]!, ...merged.values()].slice(0, MAX_MODELS);
 }
