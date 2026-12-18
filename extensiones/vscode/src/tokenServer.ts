@@ -2,10 +2,12 @@ import * as http from "http";
 import * as crypto from "node:crypto";
 import * as vscode from "vscode";
 import {
+  DEFAULT_TOKEN_SERVER_PORTS,
   HEALTH_ENDPOINT_PATH,
   SIGNOUT_ENDPOINT_PATH,
   TOKEN_ENDPOINT_PATH,
-  TOKEN_SERVER_PORT,
+  TOKEN_SERVER_HOST,
+  sanitizeTokenServerPorts,
   type SignOutReport,
 } from "@m365copilot/core";
 import { type CopilotProfile, debug, isDeepDebug, log } from "@m365copilot/core/bizchat";
@@ -103,8 +105,9 @@ export interface SignOutOutcome {
  * por donde se coordina el cierre de sesión completo con el navegador.
  */
 export class TokenAutoRefreshServer implements vscode.Disposable {
-  private server: http.Server | null = null;
-  private readonly port = TOKEN_SERVER_PORT; // Puerto fijo local para el userscript
+  private servers: http.Server[] = [];
+  /** Puertos en los que el servidor terminó escuchando (vacío si ninguno). */
+  readonly boundPorts: number[] = [];
   private pendingSignOut: PendingSignOut | null = null;
   private readonly signedOut = new vscode.EventEmitter<SignOutOutcome>();
   /** Se dispara cuando el navegador confirma que ya cerró la sesión. */
@@ -147,9 +150,16 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
   }
 
   start(): void {
-    if (this.server) return;
+    if (this.servers.length > 0) return;
 
-    this.server = http.createServer(async (req, res) => {
+    // Puertos configurables (`m365copilot.tokenServer.ports`); por defecto el
+    // contrato histórico 51827. Un puerto ocupado no tumba los demás.
+    const configured = vscode.workspace.getConfiguration("m365copilot").get<unknown>("tokenServer.ports");
+    const ports = sanitizeTokenServerPorts(
+      Array.isArray(configured) && configured.length > 0 ? configured : DEFAULT_TOKEN_SERVER_PORTS,
+    );
+
+    const handler: http.RequestListener = async (req, res) => {
       traceRequest(req, res);
       // GM_xmlhttpRequest (el que usa el userscript) no está sujeto a CORS y
       // normalmente no manda `Origin`, así que esas peticiones legítimas no
@@ -243,25 +253,30 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
         respond(res, 200, {
           status: "ok",
           service: "m365-copilot-vscode",
+          ports: [...this.boundPorts],
           pendingSignOut: this.pendingSignOut,
         });
         return;
       }
 
       respond(res, 404);
-    });
+    };
 
-    this.server.listen(this.port, "localhost", () => {
-      log(t("log.server.listening", this.port));
-    });
-
-    this.server.on("error", (error: NodeJS.ErrnoException) => {
-      if (error.code === "EADDRINUSE") {
-        log(t("log.server.portInUse", this.port));
-      } else {
-        log(t("log.server.error", error.message));
-      }
-    });
+    for (const port of ports) {
+      const server = http.createServer(handler);
+      this.servers.push(server);
+      server.on("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "EADDRINUSE") {
+          log(t("log.server.portInUse", port));
+        } else {
+          log(t("log.server.error", error.message));
+        }
+      });
+      server.listen(port, TOKEN_SERVER_HOST, () => {
+        this.boundPorts.push(port);
+        log(t("log.server.listening", port));
+      });
+    }
   }
 
   /**
@@ -294,9 +309,10 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
 
   dispose(): void {
     this.signedOut.dispose();
-    if (this.server) {
-      this.server.close();
-      this.server = null;
+    if (this.servers.length > 0) {
+      for (const server of this.servers) server.close();
+      this.servers = [];
+      this.boundPorts.length = 0;
       log(t("log.server.stopped"));
     }
   }

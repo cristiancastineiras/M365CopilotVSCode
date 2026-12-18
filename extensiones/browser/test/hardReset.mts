@@ -94,7 +94,7 @@ function installFakeChrome(options: FakeOptions = {}) {
         }
         // El navegador avisa de que terminó de cargar en otro turno.
         setTimeout(() => {
-          for (const listener of [...updateListeners]) listener(tabId, { status: "complete" });
+          for (const listener of Array.from(updateListeners)) listener(tabId, { status: "complete" });
         }, 0);
         return { id: tabId, url };
       },

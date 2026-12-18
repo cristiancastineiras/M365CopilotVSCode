@@ -1,5 +1,4 @@
 import {
-  TOKEN_SERVER_URL,
   TOKEN_ENDPOINT_PATH,
   HEALTH_ENDPOINT_PATH,
   SIGNOUT_ENDPOINT_PATH,
@@ -11,6 +10,7 @@ import {
   tokenStamp,
   type CopilotProfile,
 } from "@m365copilot/core";
+import { fetchReceiver, postToAllReceivers } from "@/utils/receiver";
 import { ext } from "@/utils/api";
 import { registerHandlers } from "@/utils/messaging";
 import {
@@ -21,6 +21,8 @@ import {
   setStorage,
 } from "@/utils/storage";
 import { hardResetMicrosoftSession, type HardResetReport } from "@/utils/hardReset";
+
+import { buildTokenPayload } from "@/utils/syncPayload";
 import { logger } from "@/utils/logger";
 import { t } from "@/utils/i18n";
 import {
@@ -61,12 +63,21 @@ export default defineBackground(() => {
     }
 
     try {
-      const response = await fetch(`${TOKEN_SERVER_URL}${TOKEN_ENDPOINT_PATH}`, {
+      // El cuerpo es el perfil + los ajustes de la extensión: el backend los
+      // aplica (hoy VS Code ignora la clave `settings`; un servidor nuevo la lee).
+      const settings = await getStorage("settings");
+      // Fan-out: el token se envía a TODOS los receptores configurados (p.
+      // ej. VS Code en 51827 y m365-copilot-server en 51829), no sólo al
+      // primero que responda.
+      const response = await postToAllReceivers(settings.receiver.ports, TOKEN_ENDPOINT_PATH, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(profile),
+        body: JSON.stringify(buildTokenPayload(profile, settings)),
       });
 
+      if (response === null) {
+        throw new Error("no receiver answered on any configured port");
+      }
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}: ${response.statusText}`);
       }
@@ -102,8 +113,9 @@ export default defineBackground(() => {
 
   async function readHealth(): Promise<Health | null> {
     try {
-      const res = await fetch(`${TOKEN_SERVER_URL}${HEALTH_ENDPOINT_PATH}`, { method: "GET" });
-      if (!res.ok) return null;
+      const settings = await getStorage("settings");
+      const res = await fetchReceiver(settings.receiver.ports, HEALTH_ENDPOINT_PATH, { method: "GET" });
+      if (res === null || !res.ok) return null;
       return (await res.json()) as Health;
     } catch {
       return null;
@@ -125,7 +137,8 @@ export default defineBackground(() => {
    */
   async function reportSignOutToVSCode(id: string | null, report: HardResetReport): Promise<void> {
     try {
-      await fetch(`${TOKEN_SERVER_URL}${SIGNOUT_ENDPOINT_PATH}`, {
+      const settings = await getStorage("settings");
+      await postToAllReceivers(settings.receiver.ports, SIGNOUT_ENDPOINT_PATH, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, report }),
@@ -269,6 +282,16 @@ export default defineBackground(() => {
         requestId,
         driveTabId: payload?.driveTabId ?? sender.tab?.id ?? null,
       });
+    },
+
+    SETTINGS_CHANGED: async () => {
+      // Ajustes nuevos: si hay perfil guardado se reenvía el POST para que el
+      // backend aplique los settings sin esperar a la siguiente captura.
+      const data = await getStorage("currentProfile");
+      if (buildProfile(data)) {
+        await sendProfileToVSCode(data);
+      }
+      return { status: "ok" as const };
     },
 
     SEND_TO_VSCODE: async () => {

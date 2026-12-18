@@ -35,6 +35,9 @@ export const es: Record<keyof typeof en, string> = {
     "Claude Sonnet de Anthropic. Tu administrador tiene que tener activados los modelos de Anthropic.",
   "model.claudeThinkDeeper.detail":
     "Claude Sonnet pensando más a fondo. Tu administrador tiene que tener activados los modelos de Anthropic. Más lento.",
+  "model.gpt62Chat.detail": "GPT 6.2, respuesta rápida.",
+  "model.gpt62SolReasoning.detail":
+    "GPT 6.2 Sol, un modelo de razonamiento: piensa antes de responder, así que es más lento.",
 
   // ------------------------------------------------------------ cliente (BizChat)
   "client.error.401.personal":

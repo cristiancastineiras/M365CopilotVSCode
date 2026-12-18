@@ -78,6 +78,24 @@ const en = {
   "error.signOutNotRequested":
     "This sign-out was not requested from VS Code, so it was refused. Use the extension’s own button, " +
     "or run “M365 Copilot: Sign out and sign in again” in VS Code.",
+  "settings.title": "Settings",
+  "settings.model": "Editor model",
+  "settings.model.auto": "Automatic",
+  "settings.language": "Language",
+  "settings.language.auto": "Automatic",
+  "settings.timeout": "Turn timeout (minutes)",
+  "settings.customModels": "Custom models (JSON array)",
+  "settings.customModels.hint":
+    "Tones or {\"tone\", \"name\"} objects, e.g. [\"Chat\", {\"tone\":\"Claude_Sonnet\",\"name\":\"Sonnet\"}]",
+  "settings.customModels.error": "Must be a JSON array of tone strings or {\"tone\", \"name\"} objects.",
+  "settings.receiverPorts": "Local receiver ports",
+  "settings.receiverPorts.hint":
+    "Comma-separated ports where the VS Code extension (or another backend) listens, e.g. 51827, 51829. Tried in order; 51827 is the default.",
+  "settings.receiverPorts.error": "Ports must be integers between 1024 and 65535.",
+  "settings.debugDeep": "Deep debug logging",
+  "settings.save": "Save settings",
+  "settings.saved": "✓ Settings saved",
+  "settings.close": "Back",
 };
 
 const es: Record<keyof typeof en, string> = {
@@ -147,6 +165,26 @@ const es: Record<keyof typeof en, string> = {
   "error.signOutNotRequested":
     "Este cierre de sesión no lo ha pedido VS Code, así que se ha rechazado. Usa el botón de la propia " +
     "extensión o ejecuta «M365 Copilot: Cerrar sesión y volver a entrar» en VS Code.",
+  "settings.title": "Ajustes",
+  "settings.model": "Modelo del editor",
+  "settings.model.auto": "Automático",
+  "settings.language": "Idioma",
+  "settings.language.auto": "Automático",
+  "settings.timeout": "Tiempo máx. de turno (min)",
+  "settings.customModels": "Modelos personalizados (array JSON)",
+  "settings.customModels.hint":
+    "Tones u objetos {\"tone\", \"name\"}, p. ej. [\"Chat\", {\"tone\":\"Claude_Sonnet\",\"name\":\"Sonnet\"}]",
+  "settings.customModels.error":
+    "Debe ser un array JSON de tones (texto) u objetos {\"tone\", \"name\"}.",
+  "settings.receiverPorts": "Puertos del receptor local",
+  "settings.receiverPorts.hint":
+    "Puertos separados por comas donde escucha la extensión de VS Code (u otro backend), p. ej. 51827, 51829. Se prueban en orden; el predeterminado es 51827.",
+  "settings.receiverPorts.error":
+    "Los puertos deben ser enteros entre 1024 y 65535.",
+  "settings.debugDeep": "Registro de depuración profundo",
+  "settings.save": "Guardar ajustes",
+  "settings.saved": "✓ Ajustes guardados",
+  "settings.close": "Volver",
 };
 
 export type MessageKey = keyof typeof en;

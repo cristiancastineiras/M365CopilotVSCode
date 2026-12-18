@@ -605,6 +605,20 @@
           "scope": "application",
           "markdownDescription": "%config.language%"
         },
+        "m365copilot.tokenServer.ports": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1024,
+            "maximum": 65535
+          },
+          "maxItems": 8,
+          "uniqueItems": true,
+          "default": [
+            51827
+          ],
+          "markdownDescription": "%config.tokenServer.ports%"
+        },
         "m365copilot.notifications.tokenExpiry": {
           "type": "boolean",
           "default": true,
@@ -625,7 +639,9 @@
             "m365-copilot-gpt",
             "m365-copilot-reasoning",
             "m365-copilot-claude",
-            "m365-copilot-claude-think-deeper"
+            "m365-copilot-claude-think-deeper",
+            "m365-copilot-gpt62-chat",
+            "m365-copilot-gpt62-sol-reasoning"
           ],
           "default": "m365-copilot-auto",
           "markdownDescription": "%config.editor.model%"
@@ -831,7 +847,9 @@
             "m365-copilot-gpt",
             "m365-copilot-reasoning",
             "m365-copilot-claude",
-            "m365-copilot-claude-think-deeper"
+            "m365-copilot-claude-think-deeper",
+            "m365-copilot-gpt62-chat",
+            "m365-copilot-gpt62-sol-reasoning"
           ],
           "default": "m365-copilot-auto",
           "description": "%config.subagents.model%"
@@ -885,7 +903,9 @@
             "m365-copilot-gpt",
             "m365-copilot-reasoning",
             "m365-copilot-claude",
-            "m365-copilot-claude-think-deeper"
+            "m365-copilot-claude-think-deeper",
+            "m365-copilot-gpt62-chat",
+            "m365-copilot-gpt62-sol-reasoning"
           ],
           "default": "m365-copilot-auto",
           "description": "%config.inlineCompletions.model%"

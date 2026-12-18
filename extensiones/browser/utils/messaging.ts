@@ -55,6 +55,11 @@ export interface MessageMap {
    * su propio token sola; muchas veces basta con recogerlo, sin recargar nada.
    */
   RESCAN_TOKEN: { request: void; response: { status: "ok" } };
+  /**
+   * El popup guardó ajustes nuevos en storage: si hay perfil, el background
+   * reenvía el POST /token para que el backend los aplique ya.
+   */
+  SETTINGS_CHANGED: { request: void; response: { status: "ok" } };
 }
 
 export type MessageType = keyof MessageMap;

@@ -105,6 +105,18 @@ const BUILTIN_SPECS: readonly Omit<CatalogModel, "family" | "source">[] = [
     tone: "Claude_Sonnet_Reasoning",
     detailKey: "model.claudeThinkDeeper.detail",
   },
+  {
+    id: "m365-copilot-gpt62-chat",
+    name: `${PREFIX}GPT 6.2 Quick response`,
+    tone: "Gpt_62_Chat",
+    detailKey: "model.gpt62Chat.detail",
+  },
+  {
+    id: "m365-copilot-gpt62-sol-reasoning",
+    name: `${PREFIX}GPT 6.2 Sol`,
+    tone: "Gpt_62_Sol_Reasoning",
+    detailKey: "model.gpt62SolReasoning.detail",
+  },
 ];
 
 export const BUILTIN_MODELS: readonly CatalogModel[] = BUILTIN_SPECS.map((model) => ({

@@ -31,6 +31,9 @@ export const en = {
     "Anthropic’s Claude Sonnet. Your admin must have Anthropic models enabled.",
   "model.claudeThinkDeeper.detail":
     "Claude Sonnet thinking deeper. Your admin must have Anthropic models enabled. Slower.",
+  "model.gpt62Chat.detail": "GPT 6.2, quick response.",
+  "model.gpt62SolReasoning.detail":
+    "GPT 6.2 Sol, a reasoning model: it thinks before answering, so it is slower.",
 
   // ------------------------------------------------------------ client (BizChat)
   "client.error.401.personal":

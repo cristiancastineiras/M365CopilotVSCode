@@ -8,6 +8,8 @@
  */
 import { ext } from "./api";
 
+import { DEFAULT_EXTENSION_SETTINGS, type ExtensionSettings } from "./settings";
+
 /** Estado del auto-renovador entre despertares del service worker. */
 export interface RefreshState {
   /** Intentos seguidos sin conseguir un token nuevo. */
@@ -64,6 +66,8 @@ export interface StorageSchema {
    * que sin esto el latido volvería a cerrar la sesión cada minuto.
    */
   handledSignOutId: string | null;
+  /** Ajustes de la extensión (ver utils/settings.ts); viajan en el POST /token. */
+  settings: ExtensionSettings;
 }
 
 const DEFAULTS: StorageSchema = {
@@ -77,6 +81,7 @@ const DEFAULTS: StorageSchema = {
   hasEverCaptured: false,
   autoOpenTab: true,
   handledSignOutId: null,
+  settings: DEFAULT_EXTENSION_SETTINGS,
 };
 
 const isStorageAvailable = (): boolean => Boolean(ext()?.storage?.local);

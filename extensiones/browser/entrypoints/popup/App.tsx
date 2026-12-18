@@ -11,6 +11,8 @@ import { getLocale, t, type MessageKey } from "@/utils/i18n";
 import { StatusRow, type Tone } from "./components/StatusRow";
 import { ConnectionArt } from "./components/ConnectionArt";
 
+import { SettingsPanel } from "./components/SettingsPanel";
+
 interface ProfileState {
   hasToken: boolean;
   minutesLeft: number | null;
@@ -53,6 +55,8 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   /** El cierre de sesión se confirma en el propio botón, sin diálogo nativo. */
   const [confirmSignOut, setConfirmSignOut] = useState(false);
+  /** Panel de ajustes (⚙): sustituye a la vista principal mientras está abierto. */
+  const [showSettings, setShowSettings] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -178,6 +182,22 @@ export default function App() {
 
   return (
     <main className="app">
+      <div className="topbar">
+        <button
+          className="icon-button"
+          title={t("settings.title")}
+          aria-label={t("settings.title")}
+          aria-pressed={showSettings}
+          onClick={() => setShowSettings((v) => !v)}
+        >
+          ⚙
+        </button>
+      </div>
+
+      {showSettings ? (
+        <SettingsPanel onClose={() => setShowSettings(false)} />
+      ) : (
+        <>
       <section className="hero">
         <ConnectionArt state={artState} />
         <h1 className="title" data-busy={hero.busy || undefined}>
@@ -271,6 +291,8 @@ export default function App() {
 
       {profile.capturedAt && (
         <footer className="footer">{t("footer.captured", relativeTime(profile.capturedAt))}</footer>
+      )}
+        </>
       )}
     </main>
   );

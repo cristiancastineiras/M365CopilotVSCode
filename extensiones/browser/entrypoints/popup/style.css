@@ -293,3 +293,139 @@ body {
     color: var(--fg1);
   }
 }
+
+/* ---------------------------------------------------- settings (⚙) */
+
+.topbar {
+  display: flex;
+  justify-content: flex-end;
+  margin: -8px -8px 0 0;
+}
+
+.icon-button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--fg3);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background 0.1s,
+    border-color 0.1s,
+    color 0.1s;
+}
+
+.icon-button:hover {
+  background: var(--hover);
+  border-color: var(--stroke-control);
+  color: var(--fg1);
+}
+
+.icon-button:active {
+  background: var(--pressed);
+}
+
+.icon-button:focus-visible {
+  outline: 2px solid var(--fg1);
+  outline-offset: 1px;
+}
+
+.icon-button[aria-pressed="true"] {
+  background: var(--hover);
+  border-color: var(--stroke-control);
+  color: var(--brand);
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--stroke);
+  border-radius: var(--radius);
+}
+
+.panel-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field .label {
+  color: var(--fg2);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.input {
+  appearance: none;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--stroke-control);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--fg1);
+  font: 13px/18px var(--font);
+}
+
+.input:hover:enabled {
+  border-color: var(--stroke-control-hover);
+}
+
+.input:focus-visible {
+  outline: 2px solid var(--fg1);
+  outline-offset: 1px;
+  border-color: var(--fg1);
+}
+
+.input:disabled {
+  border-color: var(--disabled-bg);
+  background: var(--disabled-bg);
+  color: var(--fg-disabled);
+}
+
+.textarea {
+  resize: vertical;
+  min-height: 72px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.checkbox-row {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.checkbox-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--brand);
+}
+
+.hint {
+  color: var(--fg3);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.field-error {
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 15px;
+}
