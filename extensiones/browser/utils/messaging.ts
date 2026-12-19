@@ -25,6 +25,22 @@ export interface MessageMap {
   PING: { request: void; response: { status: "pong"; url?: string } };
   GET_PROFILE: { request: void; response: { profile: any; lastSyncedAt: string | null } };
   CHECK_VSCODE: { request: void; response: { connected: boolean } };
+  /**
+   * Estado del perfil que tiene el backend local (m365-copilot-server) en su
+   * receptor: permite distinguir "el receptor responde" de "el servidor acepta
+   * el token ahora mismo". `null` si ningún puerto respondió.
+   */
+  GET_SERVER_STATUS: {
+    request: void;
+    response: {
+      port: number;
+      configured: boolean;
+      usable: boolean;
+      rejected: boolean;
+      expiresInMinutes: number | null;
+      capturedAt: string | null;
+    } | null;
+  };
   PROFILE_UPDATED: { request: any; response: { status: "ok" } };
   COPY_PROFILE: { request: void; response: { profile: any; text: string } };
   COPY_TOKEN: { request: void; response: { token: string } };

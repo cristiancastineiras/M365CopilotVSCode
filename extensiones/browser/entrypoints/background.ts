@@ -111,6 +111,52 @@ export default defineBackground(() => {
     pendingSignOut?: { id?: string } | null;
   }
 
+  /** GET /status del receptor: metadatos del perfil sin secretos. */
+  interface ServerStatus {
+    ok?: boolean;
+    profile?: {
+      configured?: boolean;
+      usable?: boolean;
+      rejected?: boolean;
+      expiresInMinutes?: number | null;
+      capturedAt?: string | null;
+    } | null;
+  }
+
+  async function readServerStatus(): Promise<{
+    port: number;
+    configured: boolean;
+    usable: boolean;
+    rejected: boolean;
+    expiresInMinutes: number | null;
+    capturedAt: string | null;
+  } | null> {
+    try {
+      const settings = await getStorage("settings");
+      for (const port of settings.receiver.ports) {
+        try {
+          const res = await fetchReceiver([port], "/status", { method: "GET" });
+          if (res === null || !res.ok) continue;
+          const body = (await res.json()) as ServerStatus;
+          const p = body.profile ?? null;
+          return {
+            port,
+            configured: p?.configured ?? false,
+            usable: p?.usable ?? false,
+            rejected: p?.rejected ?? false,
+            expiresInMinutes: p?.expiresInMinutes ?? null,
+            capturedAt: p?.capturedAt ?? null,
+          };
+        } catch {
+          // Puerto caído: se prueba el siguiente.
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   async function readHealth(): Promise<Health | null> {
     try {
       const settings = await getStorage("settings");
@@ -231,6 +277,10 @@ export default defineBackground(() => {
     CHECK_VSCODE: async () => {
       const connected = await isVSCodeReachable();
       return { connected };
+    },
+
+    GET_SERVER_STATUS: async () => {
+      return await readServerStatus();
     },
 
     PROFILE_UPDATED: async (data: any) => {

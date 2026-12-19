@@ -13,6 +13,15 @@ import { ConnectionArt } from "./components/ConnectionArt";
 
 import { SettingsPanel } from "./components/SettingsPanel";
 
+interface ServerStatus {
+  port: number;
+  configured: boolean;
+  usable: boolean;
+  rejected: boolean;
+  expiresInMinutes: number | null;
+  capturedAt: string | null;
+}
+
 interface ProfileState {
   hasToken: boolean;
   minutesLeft: number | null;
@@ -22,6 +31,8 @@ interface ProfileState {
   kind: AccountKind | null;
   /** VS Code contesta, pero no aceptó el último envío. */
   rejected: boolean;
+  /** Estado del perfil en el backend local (m365-copilot-server), si responde. */
+  server: ServerStatus | null;
 }
 
 const EMPTY: ProfileState = {
@@ -31,6 +42,7 @@ const EMPTY: ProfileState = {
   refreshAction: null,
   kind: null,
   rejected: false,
+  server: null,
 };
 
 /** Qué está haciendo el auto-renovador, en un par de palabras, y con qué color. */
@@ -69,6 +81,7 @@ export default function App() {
         refreshAction: status.refreshState.lastAction,
         kind: status.accountKind,
         rejected: rejectedByVSCode(status.syncState.lastError),
+        server: await sendMessage("GET_SERVER_STATUS", undefined),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -170,6 +183,7 @@ export default function App() {
   const vsc = rejected
     ? { tone: "bad" as const, label: t("vscode.rejected") }
     : vscodeStatus(vscode);
+  const serverStatus = serverRowStatus(profile.server);
   // Una cuenta personal no se renueva sola: el token nuevo llega cuando se chatea.
   const renewal: { label: MessageKey; tone: Tone } =
     profile.kind === "personal"
@@ -220,6 +234,11 @@ export default function App() {
         />
         <StatusRow label={t("row.token")} tone={token.tone} value={token.label} />
         <StatusRow label={t("row.vscode")} tone={vsc.tone} value={vsc.label} />
+        <StatusRow
+          label={t("row.server")}
+          tone={serverStatus.tone}
+          value={serverStatus.label}
+        />
         <StatusRow label={t("row.renewal")} tone={renewal.tone} value={t(renewal.label)} />
       </dl>
 
@@ -336,6 +355,21 @@ function vscodeStatus(vscode: VSCode): { tone: Tone; label: string } {
   if (vscode === "connected") return { tone: "ok", label: t("vscode.connected") };
   if (vscode === "disconnected") return { tone: "bad", label: t("vscode.disconnected") };
   return { tone: "neutral", label: t("vscode.checking") };
+}
+
+/**
+ * Fila del backend local (m365-copilot-server): distingue «el receptor
+ * responde» de «el servidor acepta el token ahora mismo», que es lo que de
+ * verdad importa — un token caducado deja el receptor «conectado» pero
+ * inservible.
+ */
+function serverRowStatus(server: ServerStatus | null): { tone: Tone; label: string } {
+  if (!server) return { tone: "neutral", label: t("server.none") };
+  if (server.rejected || (server.configured && !server.usable))
+    return { tone: "bad", label: t("server.rejected") };
+  if (!server.configured) return { tone: "warn", label: t("server.noProfile") };
+  const age = server.capturedAt ? ` · ${relativeTime(server.capturedAt)}` : "";
+  return { tone: "ok", label: t("server.ok", String(server.port)) + age };
 }
 
 /** Icono «ErrorCircle» al estilo Fluent, 16 px. */
