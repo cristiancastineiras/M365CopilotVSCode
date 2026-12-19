@@ -127,10 +127,10 @@ testBuildTokenPayload();
 
 function testSanitizeReceiverPorts() {
   // Default cuando falta o es inválido.
-  assert.deepEqual(sanitizeExtensionSettings({}).receiver.ports, [51827]);
-  assert.deepEqual(sanitizeExtensionSettings({ receiver: {} }).receiver.ports, [51827]);
-  assert.deepEqual(sanitizeExtensionSettings({ receiver: { ports: "nope" } }).receiver.ports, [51827]);
-  assert.deepEqual(sanitizeExtensionSettings({ receiver: { ports: [] } }).receiver.ports, [51827]);
+  assert.deepEqual(sanitizeExtensionSettings({}).receiver.ports, [51827, 51829]);
+  assert.deepEqual(sanitizeExtensionSettings({ receiver: {} }).receiver.ports, [51827, 51829]);
+  assert.deepEqual(sanitizeExtensionSettings({ receiver: { ports: "nope" } }).receiver.ports, [51827, 51829]);
+  assert.deepEqual(sanitizeExtensionSettings({ receiver: { ports: [] } }).receiver.ports, [51827, 51829]);
 
   // Enteros en rango, strings numéricos aceptados, duplicados fuera.
   assert.deepEqual(

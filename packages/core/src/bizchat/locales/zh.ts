@@ -57,4 +57,11 @@ export const zh: Readonly<Partial<Record<keyof typeof en, string>>> = {
   "client.image.type": "不支持 {0} 格式的图片（PNG、JPEG、GIF、WebP 或 BMP）",
   "client.image.tooBig": "{0} MB 的图片超过 {1} MB 的限制",
   "client.image.upload": "上传失败：{0}",
+  "client.file.tooMany": "每个请求最多携带最后 {1} 个文件（{0} 个被舍弃）",
+  "client.file.type": "不支持 {0} 文件类型（PDF、DOCX、XLSX、PPTX、TXT、JSON、CSV 或 MD）",
+  "client.file.tooBig": "{0} MB 的文件超过 {1} MB 的限制",
+  "client.file.upload": "上传失败：{0}",
+  "client.file.noToken":
+    "尚未配置 Microsoft Graph 令牌，无法附加文件（请使用 --graph-login 或 --graph-token 启动服务器）",
+  "client.file.tokenError": "无法解析 Microsoft Graph 令牌：{0}",
 };

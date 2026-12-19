@@ -77,7 +77,11 @@ export const DEFAULT_EXTENSION_SETTINGS: ExtensionSettings = {
   editor: { model: "auto" },
   chat: { maxDurationMinutes: 8 },
   models: { custom: [] },
-  receiver: { ports: [...DEFAULT_TOKEN_SERVER_PORTS] },
+  // 51827 = VS Code's receiver; 51829 = m365-copilot-server's
+  // (--receiver-port). Fan-out tolerates a dead port, so with both listed
+  // the token reaches the standalone server / AiGentAI gateway / MCP even
+  // when VS Code is closed.
+  receiver: { ports: [...DEFAULT_TOKEN_SERVER_PORTS, 51829] },
   debug: { deep: false },
   notifications: { tokenExpiry: true },
 };
@@ -103,6 +107,26 @@ function sanitizeMaxDurationMinutes(value: unknown): number {
     return DEFAULT_EXTENSION_SETTINGS.chat.maxDurationMinutes;
   }
   return Math.min(MAX_TURN_MINUTES, Math.max(MIN_TURN_MINUTES, Math.round(n)));
+}
+
+/**
+ * Puertos del receptor: lo válido se sanea con el helper compartido; si no
+ * queda nada válido, cae en el default de la extensión (que incluye el
+ * puerto del servidor standalone), no sólo en el contrato de 51827.
+ */
+function sanitizeReceiverPorts(value: unknown): number[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    return [...DEFAULT_EXTENSION_SETTINGS.receiver.ports];
+  }
+  const clean = sanitizeTokenServerPorts(value);
+  if (
+    clean.length === 1 &&
+    clean[0] === DEFAULT_TOKEN_SERVER_PORTS[0] &&
+    !value.includes(DEFAULT_TOKEN_SERVER_PORTS[0])
+  ) {
+    return [...DEFAULT_EXTENSION_SETTINGS.receiver.ports];
+  }
+  return clean;
 }
 
 /** Se queda sólo con entradas válidas: strings no vacíos o `{tone[, name]}`. */
@@ -138,7 +162,7 @@ export function sanitizeExtensionSettings(raw: unknown): ExtensionSettings {
     editor: { model: sanitizeModel(editor.model) },
     chat: { maxDurationMinutes: sanitizeMaxDurationMinutes(chat.maxDurationMinutes) },
     models: { custom: sanitizeCustomModels(models.custom) },
-    receiver: { ports: sanitizeTokenServerPorts(receiver.ports) },
+    receiver: { ports: sanitizeReceiverPorts(receiver.ports) },
     debug: { deep: debug.deep === true },
     notifications: { tokenExpiry: notifications.tokenExpiry !== false },
   };

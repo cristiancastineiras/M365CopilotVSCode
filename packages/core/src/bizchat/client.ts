@@ -151,10 +151,24 @@ export interface StreamCallbacks {
   onRemoteWork?: (detail: string) => void;
   /** An image could not be attached (unsupported, too big, upload refused); the turn goes on without it. */
   onImageSkipped?: (reason: string) => void;
+  /** A file could not be attached (unsupported, too big, upload refused); the turn goes on without it. */
+  onFileSkipped?: (reason: string) => void;
 }
 
 /** An image for the turn: a screenshot pasted in the chat, sent the way the web app sends one. */
 export interface TurnImage {
+  readonly mimeType: string;
+  readonly data: Uint8Array;
+}
+
+/**
+ * A document for the turn: uploaded to the account's OneDrive through Microsoft
+ * Graph (not through BizChat's UploadFile, which is images only), then pointed
+ * at from the chat message with a `LocalFile` annotation. `mimeType` travels
+ * with the file for callers; the upload itself is validated by file extension.
+ */
+export interface TurnFile {
+  readonly fileName: string;
   readonly mimeType: string;
   readonly data: Uint8Array;
 }
@@ -170,6 +184,39 @@ const IMAGE_FILE_TYPES: Readonly<Record<string, string>> = {
   "image/webp": "webp",
   "image/bmp": "bmp",
 };
+
+/**
+ * Documents per turn and bytes per document. Microsoft documents 20 files per
+ * conversation and 50 MB per file for Copilot uploads; the per-turn cap keeps
+ * the last ones, like images do.
+ */
+export const MAX_TURN_FILES = 20;
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+/**
+ * The document extensions the Copilot upload path accepts (Microsoft's
+ * documented list). Images (.png/.jpeg/…) are NOT here: they go through the
+ * UploadFile image path above, not Graph.
+ */
+const DOCUMENT_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  "pdf",
+  "docx",
+  "xlsx",
+  "pptx",
+  "txt",
+  "text",
+  "json",
+  "csv",
+  "md",
+]);
+/** Graph base URL; overridable so tests can point the flow at a local mock. */
+const DEFAULT_GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0";
+/**
+ * Graph requires every chunk but the last to be a multiple of 320 KiB;
+ * 13 x 320 KiB = 4,259,840 bytes, the chunk size the web app's uploads used.
+ */
+const GRAPH_CHUNK_BYTES = 13 * 320 * 1024;
+/** The `Prefer` header the web app's createUploadSession call was captured with. */
+const GRAPH_UPLOAD_PREFER = "ExtractTextOnCommit, pacToken=N";
 
 /** What BizChat's final item says about a turn it did not run: `result: { value, errorCode?, message? }`. */
 export interface ServiceResult {
@@ -608,6 +655,18 @@ export async function streamCopilotTurn(options: {
   mode?: TurnMode;
   /** Images to attach (uploaded first, like the web app does with a pasted one). */
   images?: readonly TurnImage[];
+  /** Documents to attach (uploaded to OneDrive through Graph first, then annotated). */
+  files?: readonly TurnFile[];
+  /**
+   * A Microsoft Graph access token with `Files.ReadWrite`, or a callback that
+   * returns one — required when `files` are present. Core never acquires tokens
+   * itself: the host resolves it (device-code cache, `--graph-token`, …) and
+   * hands it over, as a string or a lazy provider. Without it every file is
+   * skipped (see {@link StreamCallbacks.onFileSkipped}) and the turn goes on.
+   */
+  graphAccessToken?: string | (() => Promise<string>);
+  /** See {@link uploadFiles}'s `driveBaseUrl`: overrides the upload endpoint prefix. */
+  driveBaseUrl?: string;
   /**
    * Ends the turn early, successfully, when aborted: the server is told to stop
    * (the stop frame) and the turn resolves with what arrived. For a tool call
@@ -657,6 +716,7 @@ export async function streamCopilotTurn(options: {
       tone: wireTone ?? `${AUTO_TONE} (auto)`,
       scenario,
       images: options.images?.length ?? 0,
+      files: options.files?.length ?? 0,
       invocationType,
       conversationId,
       promptChars: prompt.length,
@@ -668,7 +728,7 @@ export async function streamCopilotTurn(options: {
 
   // Pasted images go up first, tied to this conversation; the chat message
   // then points at them. One that fails is left out, not the whole turn.
-  const annotations = await uploadImages({
+  const imageAnnotations = await uploadImages({
     images: options.images ?? [],
     uploadUrl: uploadUrlFor(base),
     profile,
@@ -681,7 +741,22 @@ export async function streamCopilotTurn(options: {
       callbacks.onImageSkipped?.(reason);
     },
   });
+  // Documents take a completely different road: a Graph upload session on the
+  // account's OneDrive, then chunked PUTs (see uploadFiles). Their annotations
+  // merge with the images' before the chat message carries them.
+  const fileAnnotations = await uploadFiles({
+    files: options.files ?? [],
+    graphAccessToken: options.graphAccessToken,
+    driveBaseUrl: options.driveBaseUrl,
+    signal,
+    scope,
+    onSkipped: (reason) => {
+      log(t("log.fileSkipped", reason));
+      callbacks.onFileSkipped?.(reason);
+    },
+  });
   if (signal.aborted) throw new CopilotClientError("__CANCELLED__");
+  const annotations = [...imageAnnotations, ...fileAnnotations];
 
   const summary = new TurnSummary();
   summary.scenario = scenario.scenario;
@@ -1856,6 +1931,231 @@ async function uploadImages(options: {
     }
   }
   return annotations;
+}
+
+/** The lowercased extension of a file name, without the dot ("Report.PDF" → "pdf"). */
+function fileExtension(fileName: string): string {
+  const dot = fileName.lastIndexOf(".");
+  return dot === -1 ? "" : fileName.slice(dot + 1).toLowerCase();
+}
+
+/** The next byte offset a 202 chunk answer asks for, from its nextExpectedRanges ("4259840-" → 4259840). */
+function nextRangeStart(body: string): number | null {
+  try {
+    const ranges = (JSON.parse(body) as { nextExpectedRanges?: unknown }).nextExpectedRanges;
+    if (!Array.isArray(ranges)) return null;
+    for (const range of ranges) {
+      if (typeof range !== "string") continue;
+      const match = /^(\d+)-/.exec(range);
+      if (match) return Number(match[1]);
+    }
+  } catch {
+    /* not JSON: reported by the caller as a failed chunk */
+  }
+  return null;
+}
+
+/**
+ * Upload the turn's documents the way the web app uploads an attached file —
+ * NOT through BizChat's UploadFile (images only), but through Microsoft Graph:
+ *
+ *   1. POST `…/me/drive/special/copilotuploads:/<name>:/createUploadSession`
+ *      with the Graph token, which answers with a pre-authenticated uploadUrl
+ *      (valid ~15 minutes) into the account's OneDrive "Microsoft Copilot Chat
+ *      Files" folder. Side effect to know about: the file PERSISTS there.
+ *   2. PUT the bytes to that uploadUrl in chunks (no Authorization header — the
+ *      URL is pre-authenticated), `Content-Range: bytes <start>-<end>/<total>`.
+ *      Intermediate chunks answer 202 with nextExpectedRanges; the final chunk
+ *      answers 201 Created with the uploaded item's metadata.
+ *   3. The chat message then carries a `LocalFile` annotation per file:
+ *      `{id: "SPO_<CID>_<itemId>", text: fileName, url: webUrl}` where itemId
+ *      is the item's full "<CID>!s…" id and CID the part before the "!".
+ *
+ * Returns the annotations of the files that made it; one that fails is reported
+ * through `onSkipped` and left out, not the whole turn. Exported so hosts can
+ * drive (and test) the Graph flow without standing up a whole BizChat turn.
+ */
+export async function uploadFiles(options: {
+  files: readonly TurnFile[];
+  /** Graph token (Files.ReadWrite) or a provider callback; resolved once per call. */
+  graphAccessToken: string | (() => Promise<string>) | undefined;
+  signal: AbortSignal;
+  scope: string;
+  onSkipped: (reason: string) => void;
+  /** Like {@link streamCopilotTurn}'s endpointBase: the tests' local mock. */
+  graphBaseUrl?: string;
+  /**
+   * Full URL prefix before `/special/copilotuploads:`; defaults to
+   * `{graphBaseUrl}/me/drive`. Hosts point this at the OneDrive personal
+   * content API (`https://my.microsoftpersonalcontent.com/personal/{cid}/_api/v2.0/drive`)
+   * when their upload token is usable there but not on graph.microsoft.com:
+   * broker-issued Graph tokens are bound to the browser session and are
+   * rejected (401) when replayed server-side, while personal-content tokens
+   * are plain bearer credentials.
+   */
+  driveBaseUrl?: string;
+}): Promise<Record<string, unknown>[]> {
+  const { files, signal, scope } = options;
+  const annotations: Record<string, unknown>[] = [];
+  if (files.length === 0) return annotations;
+  if (files.length > MAX_TURN_FILES)
+    options.onSkipped(t("client.file.tooMany", files.length - MAX_TURN_FILES, MAX_TURN_FILES));
+  const selected = files.slice(-MAX_TURN_FILES);
+
+  // The token is resolved once per turn, not once per file.
+  let token: string | null = null;
+  if (typeof options.graphAccessToken === "function") {
+    try {
+      token = await options.graphAccessToken();
+    } catch (error) {
+      options.onSkipped(
+        t("client.file.tokenError", error instanceof Error ? error.message : String(error)),
+      );
+      return annotations;
+    }
+  } else {
+    token = options.graphAccessToken ?? null;
+  }
+  if (!token) {
+    options.onSkipped(t("client.file.noToken"));
+    return annotations;
+  }
+
+  const graphBaseUrl = options.graphBaseUrl ?? DEFAULT_GRAPH_BASE_URL;
+  const driveBaseUrl = options.driveBaseUrl ?? `${graphBaseUrl}/me/drive`;
+  for (const file of selected) {
+    if (signal.aborted) break;
+    const extension = fileExtension(file.fileName);
+    if (!DOCUMENT_FILE_EXTENSIONS.has(extension)) {
+      options.onSkipped(t("client.file.type", file.fileName));
+      continue;
+    }
+    if (file.data.byteLength > MAX_FILE_BYTES) {
+      options.onSkipped(
+        t(
+          "client.file.tooBig",
+          Math.ceil(file.data.byteLength / (1024 * 1024)),
+          MAX_FILE_BYTES / (1024 * 1024),
+        ),
+      );
+      continue;
+    }
+    try {
+      annotations.push(await uploadOneFile({ file, token, signal, scope, driveBaseUrl }));
+    } catch (error) {
+      if (signal.aborted) break;
+      options.onSkipped(
+        t("client.file.upload", error instanceof Error ? error.message : String(error)),
+      );
+    }
+  }
+  return annotations;
+}
+
+/** One file through the three Graph steps above; throws on any failure. */
+async function uploadOneFile(options: {
+  file: TurnFile;
+  token: string;
+  signal: AbortSignal;
+  scope: string;
+  driveBaseUrl: string;
+}): Promise<Record<string, unknown>> {
+  const { file, token, signal, scope } = options;
+
+  // Step 1: the upload session. The folder alias `copilotuploads` is the
+  // account's "Microsoft Copilot Chat Files" folder in OneDrive.
+  const sessionUrl = `${options.driveBaseUrl}/special/copilotuploads:/${encodeURIComponent(file.fileName)}:/createUploadSession`;
+  const startedAt = Date.now();
+  debug(
+    scope,
+    `→ createUploadSession: ${file.fileName} (${file.data.byteLength} bytes)`,
+    () => ({ url: sessionUrl }),
+  );
+  const sessionResponse = await fetch(sessionUrl, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Prefer: GRAPH_UPLOAD_PREFER,
+    },
+    body: JSON.stringify({
+      item: { "@microsoft.graph.conflictBehavior": "replace", name: file.fileName },
+    }),
+    signal,
+  });
+  const sessionBody = await sessionResponse.text();
+  debug(scope, `← createUploadSession ${sessionResponse.status} (${Date.now() - startedAt} ms)`);
+  if (!sessionResponse.ok)
+    throw new Error(`createUploadSession ${sessionResponse.status}: ${truncate(sessionBody, 200)}`);
+  let uploadUrl: unknown;
+  try {
+    uploadUrl = (JSON.parse(sessionBody) as { uploadUrl?: unknown }).uploadUrl;
+  } catch {
+    /* not JSON: reported below */
+  }
+  if (typeof uploadUrl !== "string" || !uploadUrl)
+    throw new Error(`createUploadSession: no uploadUrl (${truncate(sessionBody, 200)})`);
+
+  // Step 2: the chunked PUT. Every chunk but the last is GRAPH_CHUNK_BYTES
+  // (a multiple of 320 KiB, as Graph requires). A 202 means "send the next
+  // range" — its nextExpectedRanges says where, so a resumed session continues
+  // at the offset the server asks for rather than assuming end + 1.
+  const total = file.data.byteLength;
+  let start = 0;
+  let item: Record<string, unknown> | null = null;
+  while (start < total) {
+    const end = Math.min(start + GRAPH_CHUNK_BYTES, total) - 1;
+    const chunkResponse = await fetch(uploadUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Range": `bytes ${start}-${end}/${total}`,
+        // The uploadUrl is pre-authenticated, but the personal-content
+        // endpoint enforces an MBI_SSL context policy that rejects
+        // unauthenticated PUTs from non-browser clients (401 BadContextToken);
+        // the web app's own captures carry the bearer token on these PUTs, so
+        // we send it too. Pre-authenticated URLs tolerate the extra header.
+        Authorization: `Bearer ${token}`,
+      },
+      // slice (not subarray) so the chunk is a fresh Uint8Array<ArrayBuffer>,
+      // which fetch's BodyInit accepts.
+      body: file.data.slice(start, end + 1),
+      signal,
+    });
+    const chunkBody = await chunkResponse.text();
+    debug(scope, `← chunk bytes ${start}-${end}/${total} → ${chunkResponse.status}`);
+    if (chunkResponse.status === 202) {
+      const next = nextRangeStart(chunkBody) ?? end + 1;
+      // A 202 that asks for a byte we already sent would spin forever.
+      if (next <= start)
+        throw new Error(`chunk upload: the server asked for byte ${next} after bytes ${start}-${end} (no progress)`);
+      start = next;
+      continue;
+    }
+    if (chunkResponse.status === 200 || chunkResponse.status === 201) {
+      try {
+        item = JSON.parse(chunkBody) as Record<string, unknown>;
+      } catch {
+        item = null;
+      }
+      if (!item) throw new Error(`chunk upload: no item metadata (${truncate(chunkBody, 200)})`);
+      break;
+    }
+    throw new Error(`chunk upload ${chunkResponse.status}: ${truncate(chunkBody, 200)}`);
+  }
+  if (!item) throw new Error("chunk upload: the session ended without a final item response");
+
+  // Step 3: the LocalFile annotation. The item id is "<CID>!s<hex>"; the
+  // annotation id is "SPO_<CID>_<itemId>", as the web app's captured frames do.
+  const itemId = typeof item.id === "string" ? item.id : "";
+  if (!itemId) throw new Error("chunk upload: the uploaded item has no id");
+  const cid = itemId.split("!")[0] ?? "";
+  return {
+    id: `SPO_${cid}_${itemId}`,
+    text: file.fileName,
+    url: typeof item.webUrl === "string" ? item.webUrl : "",
+    messageAnnotationType: "LocalFile",
+  };
 }
 
 /** The `variants` query parameter of the captured endpoint, if any. */

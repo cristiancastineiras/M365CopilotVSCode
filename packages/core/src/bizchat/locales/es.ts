@@ -100,6 +100,15 @@ export const es: Record<keyof typeof en, string> = {
   "client.image.type": "las imágenes {0} no son compatibles (PNG, JPEG, GIF, WebP o BMP)",
   "client.image.tooBig": "una imagen de {0} MB supera el límite de {1} MB",
   "client.image.upload": "la subida ha fallado: {0}",
+  "client.file.tooMany":
+    "con cada petición solo van los {1} últimos archivos ({0} se quedan fuera)",
+  "client.file.type":
+    "{0} no es un tipo de archivo compatible (PDF, DOCX, XLSX, PPTX, TXT, JSON, CSV o MD)",
+  "client.file.tooBig": "un archivo de {0} MB supera el límite de {1} MB",
+  "client.file.upload": "la subida ha fallado: {0}",
+  "client.file.noToken":
+    "no hay ningún token de Microsoft Graph configurado, así que no se pueden adjuntar archivos (inicia el servidor con --graph-login o --graph-token)",
+  "client.file.tokenError": "no se ha podido resolver el token de Microsoft Graph: {0}",
 
   // ------------------------------------------------------------ registro (canal de salida)
   "log.newTurn": "--- nuevo turno ---",
@@ -123,6 +132,7 @@ export const es: Record<keyof typeof en, string> = {
   "log.turnStoppedEarly":
     "turno terminado en cuanto la llamada a herramienta estuvo completa ({0} chars recibidos)",
   "log.imageSkipped": "imagen no adjuntada: {0}",
+  "log.fileSkipped": "archivo no adjuntado: {0}",
   "log.remoteWork": "el modelo está trabajando en el sandbox en la nube de M365, no aquí: {0}",
 
   // ------------------------------------------------------------ protocolo de herramientas (lo lee el modelo)
