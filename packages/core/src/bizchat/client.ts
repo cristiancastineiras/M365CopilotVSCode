@@ -155,6 +155,29 @@ export interface StreamCallbacks {
   onFileSkipped?: (reason: string) => void;
 }
 
+/**
+ * The two per-turn promises of the shared teardown contract, given to the
+ * consumer through `onTurnHandle`:
+ *
+ * - `settled`: the runner promise. Fulfills when the turn completes, rejects
+ *   when it fails or is cancelled.
+ * - `teardown`: the REAL teardown signal. Resolves ONLY when the upstream
+ *   websocket is confirmed closed or the server's stop-ack arrived after a
+ *   cancellation (normal, uncancelled completion also resolves it, when the
+ *   socket closes). Rejects with {@link CopilotTeardownTimeoutError} when the
+ *   transport is still open when the stop grace (STOP_GRACE_MS) expires.
+ *   It never resolves on `settled` alone, and its rejection never settles
+ *   the runner.
+ *
+ * A consumer that quarantines a conversation key (the local server) releases
+ * it only when `teardown` has RESOLVED: never on `settled` alone, never on a
+ * TTL, never on a teardown rejection.
+ */
+export interface CopilotTurnHandle {
+  settled: Promise<void>;
+  teardown: Promise<void>;
+}
+
 /** An image for the turn: a screenshot pasted in the chat, sent the way the web app sends one. */
 export interface TurnImage {
   readonly mimeType: string;
@@ -241,6 +264,20 @@ export interface WebSource {
 export type TurnMode = "tools" | "web";
 
 export class CopilotClientError extends Error {}
+
+/**
+ * The stop grace (STOP_GRACE_MS) expired with the transport still open: the
+ * upstream operation is NOT confirmed dead. This is the rejection
+ * {@link CopilotTurnHandle.teardown} carries, and a consumer must not release
+ * a quarantined conversation key on it.
+ */
+export class CopilotTeardownTimeoutError extends CopilotClientError {
+  constructor() {
+    super(
+      `stop grace expired after ${STOP_GRACE_MS} ms with the socket still open; upstream teardown unconfirmed`,
+    );
+  }
+}
 
 /**
  * Raised when the server rejects the WebSocket upgrade with an auth status
@@ -618,11 +655,6 @@ function describeUpgradeFailure(
   );
 }
 
-/**
- * A single Copilot turn over the BizChat/Sydney WebSocket. We open one socket
- * per turn (mirroring the web app), replay the captured invocation frame with
- * the user's prompt and chosen `tone`, then stream the reply.
- */
 /** Conversation and routing affinity shared by the turns of one agent loop. */
 export interface CopilotConversation {
   conversationId: string;
@@ -634,6 +666,18 @@ export function createCopilotConversation(): CopilotConversation {
   return { conversationId: randomUUID(), sessionKey: randomUUID(), isStartOfSession: true };
 }
 
+/**
+ * A single Copilot turn over the BizChat/Sydney WebSocket. We open one socket
+ * per turn (mirroring the web app), replay the captured invocation frame with
+ * the user's prompt and chosen `tone`, then stream the reply.
+ *
+ * The returned promise is the runner promise (`settled` in the shared
+ * contract). The real teardown signal travels through the `onTurnHandle`
+ * option: `teardown` resolves only when the upstream socket is confirmed
+ * closed or the server's stop-ack arrived, and rejects with
+ * {@link CopilotTeardownTimeoutError} when the transport is still open at the
+ * stop-grace expiry. See {@link CopilotTurnHandle}.
+ */
 export async function streamCopilotTurn(options: {
   profile: CopilotProfile;
   prompt: string;
@@ -674,6 +718,17 @@ export async function streamCopilotTurn(options: {
    * and can run for minutes. `signal`, by contrast, cancels.
    */
   stopSignal?: AbortSignal;
+  /**
+   * Given this turn's {@link CopilotTurnHandle} synchronously, before any
+   * upload or socket work. A callback rather than a changed return type, so
+   * existing `await streamCopilotTurn(...)` callers keep working unchanged.
+   * Consumers that quarantine a conversation key (the local server) pass it
+   * to learn when the upstream transport is really dead. Note the returned
+   * promise is the async function's own promise over `handle.settled`: a
+   * caller that only uses the handle must still attach a handler to the
+   * returned promise.
+   */
+  onTurnHandle?: (handle: CopilotTurnHandle) => void;
 }): Promise<void> {
   const { profile, prompt, tone, callbacks, signal } = options;
   const log = options.log ?? (() => {});
@@ -730,6 +785,34 @@ export async function streamCopilotTurn(options: {
     }),
   );
 
+  // The shared contract's per-turn handle. Both promises are created up
+  // front so `onTurnHandle` fires synchronously, before any upload or socket
+  // work; the runner promise is wired to `settledPromise` below.
+  let resolveSettled!: () => void;
+  let rejectSettled!: (error: unknown) => void;
+  const settledPromise = new Promise<void>((resolve, reject) => {
+    resolveSettled = resolve;
+    rejectSettled = reject;
+  });
+  let resolveTeardown!: () => void;
+  let rejectTeardown!: (error: Error) => void;
+  const teardownPromise = new Promise<void>((resolve, reject) => {
+    resolveTeardown = resolve;
+    rejectTeardown = reject;
+  });
+  // A teardown rejection must never take down a caller that only awaits the
+  // runner promise: mark it handled here. A consumer holding the promise
+  // still sees the rejection when it awaits it.
+  void teardownPromise.catch(() => {});
+  try {
+    options.onTurnHandle?.({ settled: settledPromise, teardown: teardownPromise });
+  } catch (error) {
+    debug(
+      "ws",
+      `onTurnHandle callback threw: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
   // Pasted images go up first, tied to this conversation; the chat message
   // then points at them. One that fails is left out, not the whole turn.
   const imageAnnotations = await uploadImages({
@@ -759,21 +842,43 @@ export async function streamCopilotTurn(options: {
       callbacks.onFileSkipped?.(reason);
     },
   });
-  if (signal.aborted) throw new CopilotClientError("__CANCELLED__");
+  if (signal.aborted) {
+    // Cancelled before the socket existed: nothing upstream to tear down.
+    const error = new CopilotClientError("__CANCELLED__");
+    rejectSettled(error);
+    resolveTeardown();
+    return settledPromise;
+  }
   const annotations = [...imageAnnotations, ...fileAnnotations];
 
   const summary = new TurnSummary();
   summary.scenario = scenario.scenario;
 
-  const ws = new WebSocket(url, {
-    headers: {
-      Origin: profile.origin,
-      "User-Agent": profile.userAgent,
-      "X-RoutingParameter-SessionKey": sessionKey,
-    },
-    // Sydney refuses connections without a browser-like handshake; ws lets
-    // us set the headers Node's native WebSocket cannot.
-    followRedirects: true,
+  let ws: WebSocket;
+  try {
+    ws = new WebSocket(url, {
+      headers: {
+        Origin: profile.origin,
+        "User-Agent": profile.userAgent,
+        "X-RoutingParameter-SessionKey": sessionKey,
+      },
+      // Sydney refuses connections without a browser-like handshake; ws lets
+      // us set the headers Node's native WebSocket cannot.
+      followRedirects: true,
+    });
+  } catch (error) {
+    // The socket never existed: nothing upstream to tear down.
+    rejectSettled(error);
+    resolveTeardown();
+    return settledPromise;
+  }
+  // The real teardown signal: the socket being confirmed closed resolves
+  // `teardown` on every path (normal completion, cancel, failure). Attached
+  // here, before the runner's own handlers, so no exit path can leave it
+  // pending.
+  ws.once("close", () => {
+    debug(scope, `teardown: socket confirmed closed ${since()}`);
+    resolveTeardown();
   });
   debug(scope, "WebSocket created, upgrading", () => ({
     url: redactUrl(url),
@@ -828,7 +933,7 @@ export async function streamCopilotTurn(options: {
 
   const repetitionGuard = new RunawayRepetitionGuard();
 
-  return new Promise<void>((resolve, reject) => {
+  const runTurn = (resolve: () => void, reject: (error: unknown) => void): void => {
     /**
      * `stopServer`: the turn ends on our side while the server may still be
      * generating (cancel, timeout, runaway, a tool call that is complete) — tell
@@ -845,7 +950,22 @@ export async function streamCopilotTurn(options: {
           stopSent = true;
           send(STOP_FRAME, "stop");
           log(t("log.stopSent"));
-          stopTimer = setTimeout(() => ws.close(), STOP_GRACE_MS);
+          stopTimer = setTimeout(() => {
+            // The grace deadline, fail-closed: unless the socket is already
+            // confirmed closed, `teardown` REJECTS (the upstream operation
+            // may still be alive) and the socket is closed anyway, as before.
+            if (ws.readyState === WebSocket.CLOSED) return;
+            debug(
+              scope,
+              `teardown: stop grace expired with the socket still open (readyState ${ws.readyState})`,
+            );
+            rejectTeardown(new CopilotTeardownTimeoutError());
+            try {
+              ws.close();
+            } catch {
+              /* ignore */
+            }
+          }, STOP_GRACE_MS);
           return;
         }
         if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
@@ -1113,7 +1233,14 @@ export async function streamCopilotTurn(options: {
         // Our side already ended the turn. After a stop, the server's
         // completion is its ack: close the socket then.
         if (settled) {
-          if (stopSent && (frame.type === 3 || frame.type === 7)) ws.close();
+          if (stopSent && (frame.type === 3 || frame.type === 7)) {
+            // The server's completion after our stop frame is its ack: the
+            // upstream operation is confirmed dead. `teardown` resolves on
+            // the ack itself, without waiting for the socket close.
+            debug(scope, `teardown: stop ack received (frame type ${frame.type}) ${since()}`);
+            resolveTeardown();
+            ws.close();
+          }
           continue;
         }
 
@@ -1246,7 +1373,22 @@ export async function streamCopilotTurn(options: {
         });
       }
     });
-  });
+  };
+
+  try {
+    runTurn(resolveSettled, rejectSettled);
+  } catch (error) {
+    // Defensive: the runner body only defines handlers and timers, so this is
+    // not expected. Reject the runner and close the socket; the close listener
+    // above settles `teardown`.
+    rejectSettled(error instanceof Error ? error : new Error(String(error)));
+    try {
+      ws.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  return settledPromise;
 }
 
 interface FrameHandlers {
@@ -1732,6 +1874,12 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * yet, so a retry is invisible except for latency. Once so much as one
  * character has streamed, a failure is surfaced as-is: silently restarting a
  * partially-shown answer would risk a duplicated/contradictory reply.
+ *
+ * The `onTurnHandle` option gives the consumer ONE handle for the whole
+ * wrapper: `settled` is the wrapper's own outcome, and `teardown` resolves
+ * only when EVERY attempt's transport is confirmed closed (a retried
+ * attempt's socket can still be inside its stop grace when the next attempt
+ * starts) and rejects as soon as any attempt's teardown rejects.
  */
 export async function streamCopilotTurnWithRetry(
   options: Parameters<typeof streamCopilotTurn>[0] & { retryDelayMs?: number },
@@ -1747,20 +1895,83 @@ export async function streamCopilotTurnWithRetry(
     },
   };
 
+  // The wrapper's own contract handle, created up front so the consumer's
+  // callback fires synchronously (see streamCopilotTurn).
+  let resolveSettled!: () => void;
+  let rejectSettled!: (error: unknown) => void;
+  const settledPromise = new Promise<void>((resolve, reject) => {
+    resolveSettled = resolve;
+    rejectSettled = reject;
+  });
+  let resolveTeardown!: () => void;
+  let rejectTeardown!: (error: Error) => void;
+  const teardownPromise = new Promise<void>((resolve, reject) => {
+    resolveTeardown = resolve;
+    rejectTeardown = reject;
+  });
+  void teardownPromise.catch(() => {});
+  let attemptsOpen = 0;
+  let attemptsDone = false;
+  let teardownFailed = false;
+  const maybeResolveTeardown = () => {
+    if (!teardownFailed && attemptsDone && attemptsOpen === 0) resolveTeardown();
+  };
   try {
-    await streamCopilotTurn({ ...options, conversation, callbacks });
+    options.onTurnHandle?.({ settled: settledPromise, teardown: teardownPromise });
   } catch (error) {
-    if (emittedAny || options.signal.aborted || !isRetryableClientError(error)) throw error;
-    log(t("log.retrying", error instanceof Error ? error.message : String(error)));
     debug(
       "ws",
-      `retrying the turn once in ${options.retryDelayMs ?? 1200} ms (nothing had been shown yet)`,
-      error,
+      `onTurnHandle callback threw: ${error instanceof Error ? error.message : String(error)}`,
     );
-    await delay(options.retryDelayMs ?? 1200, options.signal);
-    if (options.signal.aborted) throw error;
-    await streamCopilotTurn({ ...options, conversation, callbacks });
   }
+  // Each attempt reports its own teardown here instead of to the consumer.
+  const attemptOptions = {
+    ...options,
+    conversation,
+    callbacks,
+    onTurnHandle: (handle: CopilotTurnHandle) => {
+      attemptsOpen++;
+      handle.teardown.then(
+        () => {
+          attemptsOpen--;
+          maybeResolveTeardown();
+        },
+        (error: Error) => {
+          teardownFailed = true;
+          attemptsOpen--;
+          rejectTeardown(error);
+        },
+      );
+    },
+  };
+
+  const run = async (): Promise<void> => {
+    try {
+      await streamCopilotTurn(attemptOptions);
+    } catch (error) {
+      if (emittedAny || options.signal.aborted || !isRetryableClientError(error)) throw error;
+      log(t("log.retrying", error instanceof Error ? error.message : String(error)));
+      debug(
+        "ws",
+        `retrying the turn once in ${options.retryDelayMs ?? 1200} ms (nothing had been shown yet)`,
+        error,
+      );
+      await delay(options.retryDelayMs ?? 1200, options.signal);
+      if (options.signal.aborted) throw error;
+      await streamCopilotTurn(attemptOptions);
+    }
+  };
+
+  try {
+    await run();
+    resolveSettled();
+  } catch (error) {
+    rejectSettled(error);
+  } finally {
+    attemptsDone = true;
+    maybeResolveTeardown();
+  }
+  return settledPromise;
 }
 
 /**
