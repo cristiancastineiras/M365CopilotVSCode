@@ -687,9 +687,13 @@ export async function streamCopilotTurn(options: {
   // reconnects so subsequent turns reach the same regional conversation.
   const conversation = options.conversation ?? createCopilotConversation();
   const { conversationId, sessionKey, isStartOfSession } = conversation;
+  // One fresh request id per turn, shared by the URL's clientrequestid and the
+  // invocation's requestId/clientCorrelationId/message.requestId; the captured
+  // web app invocation carries the same value in all of them.
+  const requestId = randomUUID();
   const base =
     options.endpointBase ?? testEndpointBase ?? `${DEFAULT_ENDPOINT_HOST}${DEFAULT_ENDPOINT_PATH}`;
-  const url = buildEndpoint(profile, conversationId, base, mode, scenario);
+  const url = buildEndpoint(profile, conversationId, sessionKey, requestId, base, mode, scenario);
   const invocationId = "0";
   const invocationType = profile.invocationType || 4;
 
@@ -1132,6 +1136,8 @@ export async function streamCopilotTurn(options: {
             invocationType,
             invocationId,
             conversationId,
+            sessionKey,
+            requestId,
             log,
             mode,
             scope,
@@ -1465,6 +1471,8 @@ function sendInvocation(
   invocationType: number,
   invocationId: string,
   conversationId: string,
+  sessionKey: string,
+  requestId: string,
   log: (message: string) => void,
   mode: TurnMode,
   scope: string,
@@ -1481,6 +1489,8 @@ function sendInvocation(
           tone,
           conversationId,
           annotations,
+          sessionKey,
+          requestId,
         )
       : buildInvocationArgs(prompt, tone, conversationId, annotations);
 
@@ -1572,6 +1582,8 @@ export function buildWebInvocationArgs(
   tone: string | null,
   conversationId: string,
   annotations: readonly Record<string, unknown>[] = [],
+  sessionKey?: string,
+  requestId?: string,
 ): Record<string, unknown> {
   const args = JSON.parse(JSON.stringify(template)) as Record<string, unknown>;
   const captured =
@@ -1585,7 +1597,19 @@ export function buildWebInvocationArgs(
     text: prompt,
     locale: bizChatLocale(),
   };
-  for (const key of ["requestId", "messageId"]) if (key in message) message[key] = randomUUID();
+  // The captured web app invocation carries ONE fresh request id per turn in
+  // requestId, clientCorrelationId and message.requestId alike, and a
+  // sessionId that is stable across the conversation's turns and matches the
+  // connection's session id. A captured template's own values are stale (they
+  // belong to the browser session the capture came from), so every id the
+  // template carries is rebuilt here: the request id fresh per turn, the
+  // session id from the conversation. Leaving the captured sessionId in place
+  // made continued WEB: turns fail upstream (InvalidRequest / empty answer):
+  // the payload's session id contradicted the connection's.
+  const freshRequestId = requestId ?? randomUUID();
+  for (const key of ["requestId", "messageId"]) {
+    if (key in message) message[key] = key === "requestId" ? freshRequestId : randomUUID();
+  }
   if ("timestamp" in message) message.timestamp = new Date().toISOString();
   // What the web page attached to ITS message (files, cards…) is not ours.
   for (const key of [
@@ -1600,8 +1624,24 @@ export function buildWebInvocationArgs(
   }
   if (annotations.length > 0) message.messageAnnotations = [...annotations];
   args.message = message;
-  for (const key of ["previousMessages", "conversationSignature", "gptId"]) delete args[key];
-  if ("requestId" in args) args.requestId = randomUUID();
+  // `disconnectBehavior` is the web app's own resume contract ("continue":
+  // keep generating server-side across a disconnect so the browser can resume
+  // on its next socket). This client opens a FRESH socket per turn and closes
+  // it when the answer completes, so replaying the captured value makes
+  // upstream treat every continuation as a resume of the previous,
+  // disconnected turn: continued WEB: turns were rejected with InvalidRequest
+  // (surfaced as model_unavailable) or answered with empty content. The lean
+  // and synthetic templates omit the key; drop the captured one the same way.
+  for (const key of [
+    "previousMessages",
+    "conversationSignature",
+    "gptId",
+    "disconnectBehavior",
+  ])
+    delete args[key];
+  if ("requestId" in args) args.requestId = freshRequestId;
+  if ("clientCorrelationId" in args) args.clientCorrelationId = freshRequestId;
+  if ("sessionId" in args && sessionKey) args.sessionId = sessionKey;
   if ("traceId" in args) args.traceId = randomUUID().replace(/-/g, "");
   // Auto is Auto here too: the captured template carries whichever model the
   // user last picked in the web app, not the one chosen in VS Code.
@@ -1737,20 +1777,32 @@ export async function streamCopilotTurnWithRetry(
 function buildEndpoint(
   profile: CopilotProfile,
   conversationId: string,
+  sessionKey: string,
+  requestId: string,
   base: string,
   mode: TurnMode,
   scenario: { scenario: string; licenseType?: string },
 ): string {
-  const sessionId = randomUUID();
-
+  // The session id in the URL must be STABLE across the turns of one
+  // conversation (github.com/cramt/m365-copilot-proxy docs: each turn opens a
+  // fresh WebSocket but reuses the same ConversationId and X-SessionId), while
+  // the clientrequestid is fresh per turn: it identifies the request, and
+  // reusing it makes a continuation look like a duplicate of the previous
+  // turn. A fresh random session id per connection made continued WEB: turns
+  // answer with empty content (or the previous turn's answer): upstream keys
+  // the web-mode conversation state on the session id, so a continuation that
+  // arrives with a new one is treated as an unknown session on an existing
+  // conversation. The conversation's sessionKey is stable per conversation
+  // and already goes out as the X-RoutingParameter-SessionKey header, so it
+  // is the natural session id.
   const oid = profile.claims?.oid ?? "";
   const tid = profile.claims?.tid ?? "";
   const params = new URLSearchParams({
     access_token: profile.accessToken,
     ConversationId: conversationId,
-    chatsessionid: sessionId,
-    clientrequestid: sessionId,
-    "X-SessionId": sessionId,
+    chatsessionid: sessionKey,
+    clientrequestid: requestId,
+    "X-SessionId": sessionKey,
     source: "officeweb",
     product: "Office",
     agentHost: "Bizchat.FullScreen",
