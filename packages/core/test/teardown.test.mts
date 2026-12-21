@@ -27,11 +27,41 @@
  *                                                  later close does not resolve teardown,
  *                                                  hardCancel after rejection is a no-op
  *      11. hardCancel on a live turn (double call) -> runner cancelled, socket killed,
- *                                                  no stop frame, teardown resolves
- *   C4 12. retry: attempt 1 lingers past its grace while attempt 2 runs ->
+ *                                                  no stop frame, teardown REJECTS as
+ *                                                  unconfirmed (round 11 changed this:
+ *                                                  was "resolves on close")
+ *   C4 12. retry: attempt 1 fails after its invocation was sent and its close is
+ *                                                  unconfirmed while attempt 2 runs ->
  *                                                  wrapper teardown REJECTS
  *      13. wrapper hardCancel (double call)     -> the attempt's transport dies,
- *                                                  wrapper teardown resolves
+ *                                                  wrapper teardown REJECTS as
+ *                                                  unconfirmed (round 11 changed this)
+ *
+ *   round 11 (workstream C, pinned teardown semantics): a socket close ALONE
+ *   never resolves teardown. It resolves only on a correlated stop-ack, on a
+ *   normal end-of-turn completion (final completion frame) followed by the
+ *   socket close, or when no chat invocation ever left on the transport.
+ *   Every other close REJECTS with CopilotUnconfirmedTeardownError.
+ *   14. error chat-completion -> fail -> LOCAL close -> teardown REJECTS
+ *                                                  (local close without ack)
+ *   15. error-bearing stop completion           -> teardown REJECTS as
+ *                                                  unconfirmed, not an ack
+ *   16. hardCancel during the stop-grace wait   -> socket terminated at once,
+ *                                                  teardown REJECTS as
+ *                                                  unconfirmed (not the watchdog)
+ *   17. hardCancel during the image upload      -> upload aborted, settled
+ *                                                  rejects, teardown RESOLVES
+ *                                                  (no socket ever opened)
+ *   18. wrapper hardCancel during retry backoff -> backoff ends early, NO
+ *                                                  retry is dispatched,
+ *                                                  wrapper teardown RESOLVES
+ *   19. retry wrapper happy path                -> attempt 1 fails before its
+ *                                                  invocation (teardown
+ *                                                  resolves), attempt 2
+ *                                                  completes normally ->
+ *                                                  wrapper teardown RESOLVES
+ *   5/11/12/13 above were updated to the round-11 expectations where the
+ *   pinned semantics changed the outcome.
  *
  * Grace-dependent tests use the `stopGraceMs` test seam (hundreds of ms)
  * instead of waiting out the real 2 s STOP_GRACE_MS.
@@ -46,6 +76,7 @@ import {
   streamCopilotTurnWithRetry,
   CopilotClientError,
   CopilotTeardownTimeoutError,
+  CopilotUnconfirmedTeardownError,
   type CopilotTurnHandle,
 } from "../src/bizchat/index.ts";
 import type { CopilotProfile } from "../src/bizchat/profile.ts";
@@ -96,7 +127,7 @@ function botUpdate(messages: unknown[]): string {
 }
 
 type Reply = "partial" | "end-of-request";
-type StopBehavior = "ack" | "ignore" | "foreign-ack";
+type StopBehavior = "ack" | "ignore" | "foreign-ack" | "error-ack";
 
 interface MockServer {
   port: number;
@@ -120,18 +151,27 @@ interface MockServer {
  * own invocationId (the real server's behavior), "ignore" keeps the socket
  * open and says nothing, "foreign-ack" sends a completion for the CHAT
  * invocation (id "0") instead, a stale/foreign ack that must not confirm
- * teardown. `failFirstConnection` closes the first socket right after the
- * handshake ack, without any chat content (a retryable failure).
- * `handshakeErrorFirstConnection` answers the first handshake with an error
- * frame: the client fails retryably AFTER the handshake completed, so its
- * cleanup sends a stop frame on a still-open socket (the lingering-attempt
- * scenario for the retry test).
+ * teardown, and "error-ack" sends an ERROR-bearing completion for the stop
+ * invocation, a refused stop that must reject teardown. `failFirstConnection`
+ * closes the first socket right after the handshake ack, without any chat
+ * content (a retryable failure whose close is unconfirmed under round 11: the
+ * invocation was sent). `handshakeErrorFirstConnection` answers the first
+ * handshake with an error frame: the client fails retryably BEFORE its
+ * invocation was sent, so its teardown resolves (nothing upstream exists).
+ * `transientErrorFirstConnection` answers the first chat invocation with an
+ * error completion whose reason looks transient: the client fails retryably
+ * AFTER the invocation was sent and closes locally, an unconfirmed close that
+ * must reject teardown. `errorCompletion` answers every chat invocation with
+ * an error completion after the partial text (the local-close-without-ack
+ * scenario). `hangUploads` never answers the image UploadFile POST.
  */
 function startMockServer(options: {
   reply: Reply;
   stop: StopBehavior;
   failFirstConnection?: boolean;
   handshakeErrorFirstConnection?: boolean;
+  transientErrorFirstConnection?: boolean;
+  errorCompletion?: boolean;
   hangUploads?: boolean;
   onUploadStart?: () => void;
 }): Promise<MockServer> {
@@ -166,6 +206,7 @@ function startMockServer(options: {
       const index = connections;
       const failThisOne = options.failFirstConnection === true && index === 1;
       const handshakeErrorThisOne = options.handshakeErrorFirstConnection === true && index === 1;
+      const transientErrorThisOne = options.transientErrorFirstConnection === true && index === 1;
       let handshaken = false;
       socket.on("close", () => {
         serverCloses++;
@@ -196,6 +237,16 @@ function startMockServer(options: {
               // The server's completion for the stop invocation is its ack;
               // it echoes the invocationId the stop frame carried.
               socket.send(JSON.stringify({ type: 3, invocationId: frame.invocationId }) + RS);
+            } else if (options.stop === "error-ack") {
+              // An ERROR-bearing completion for the stop invocation: the
+              // stop was refused, so teardown must reject as unconfirmed.
+              socket.send(
+                JSON.stringify({
+                  type: 3,
+                  invocationId: frame.invocationId,
+                  error: "mock stop refusal",
+                }) + RS,
+              );
             } else if (options.stop === "foreign-ack") {
               // A completion for the CHAT invocation (id "0"), not for the
               // stop invocation: stale/foreign, must not confirm teardown.
@@ -206,12 +257,44 @@ function startMockServer(options: {
             continue;
           }
 
-          if (frame.target === "chat" && !failThisOne && !handshakeErrorThisOne) {
+          if (
+            frame.target === "chat" &&
+            !failThisOne &&
+            !handshakeErrorThisOne &&
+            !transientErrorThisOne
+          ) {
             setTimeout(() => {
               socket.send(botUpdate([{ author: "bot", text: "Hola" }]));
-              if (options.reply === "end-of-request") {
+              if (options.errorCompletion) {
+                // The chat invocation completes WITH an error after the
+                // partial text: the client fails and closes locally, an
+                // unconfirmed close that must reject teardown.
+                socket.send(
+                  JSON.stringify({
+                    type: 3,
+                    invocationId: frame.invocationId,
+                    error: "mock turn failure",
+                  }) + RS,
+                );
+              } else if (options.reply === "end-of-request") {
                 socket.send(botUpdate([{ author: "bot", messageType: "EndOfRequest" }]));
               }
+            }, 5);
+          }
+
+          if (frame.target === "chat" && transientErrorThisOne) {
+            // A retryable failure AFTER the invocation was sent: an error
+            // completion whose reason looks transient (capacity), so the
+            // wrapper retries, but the client's local close afterwards is
+            // unconfirmed and must reject teardown.
+            setTimeout(() => {
+              socket.send(
+                JSON.stringify({
+                  type: 3,
+                  invocationId: frame.invocationId,
+                  error: "capacity exceeded, try again",
+                }) + RS,
+              );
             }, 5);
           }
         }
@@ -414,10 +497,13 @@ async function testTeardownRejectionDoesNotTouchRunner() {
 }
 
 async function testRetryWrapperHandle() {
-  // First connection fails retryably (clean close, no content), the retry
-  // succeeds. The wrapper exposes ONE handle: settled fulfills with the
-  // retry's outcome and teardown resolves once every attempt's socket is
-  // confirmed closed.
+  // Round 11 updated this test: attempt 1 fails with a bare socket close
+  // AFTER its chat invocation was sent (failFirstConnection). That close is
+  // unconfirmed (no stop-ack, no final completion frame), so attempt 1's
+  // teardown REJECTS with CopilotUnconfirmedTeardownError and the wrapper
+  // teardown REJECTS with it (first rejection wins), even though the retry
+  // succeeds and the wrapper settled fulfills with its answer. The wrapper
+  // exposes ONE handle for the whole retry.
   const server = await startMockServer({
     reply: "end-of-request",
     stop: "ack",
@@ -441,14 +527,20 @@ async function testRetryWrapperHandle() {
       handle = h;
     },
   });
+  void runner.catch(() => {});
   assert.ok(handle, "onTurnHandle did not fire");
   await within(handle.settled, 8000, "wrapper settled");
   await within(runner, 8000, "wrapper runner promise");
   assert.equal(text, "Hola");
   assert.equal(server.connections(), 2, "expected exactly one retry");
-  await within(handle.teardown, 8000, "wrapper teardown");
+  // Attempt 1's bare close is unconfirmed: the wrapper teardown REJECTS.
+  const teardownError = await within(rejectionOf(handle.teardown), 8000, "wrapper teardown");
+  assert.ok(
+    teardownError instanceof CopilotUnconfirmedTeardownError,
+    `expected CopilotUnconfirmedTeardownError from attempt 1's bare close, got ${String(teardownError)}`,
+  );
   server.close();
-  console.log("  ✓ streamCopilotTurnWithRetry -> one handle, teardown after every attempt closed");
+  console.log("  ✓ retry wrapper: unconfirmed attempt 1 rejects wrapper teardown; retry still ran");
 }
 
 // ------------------------------------------------------------------ round 10, C1
@@ -648,10 +740,12 @@ async function testWatchdogRejectionIsAuthoritative() {
 }
 
 async function testHardCancelKillsLiveTurn() {
-  // C3: hardCancel on a live turn, called twice (idempotent). The runner
-  // settles as cancelled, the socket is actually killed (terminate, not a
-  // graceful close the server could ignore), no stop frame is sent, and
-  // teardown resolves on the resulting close (it was still pending).
+  // Round 11 (decisive): hardCancel on a live turn, called twice (idempotent).
+  // The runner settles as cancelled, the socket is actually killed (terminate,
+  // not a graceful close the server could ignore), no stop frame is sent. The
+  // LOCAL close that follows does NOT prove the upstream operation stopped,
+  // so teardown REJECTS as unconfirmed (CopilotUnconfirmedTeardownError); it
+  // must not resolve, and the rejection is authoritative.
   const server = await startMockServer({ reply: "partial", stop: "ack" });
   let handle: CopilotTurnHandle | undefined;
   let firstText: () => void = () => {};
@@ -683,25 +777,37 @@ async function testHardCancelKillsLiveTurn() {
   // The transport actually died server-side, without any stop frame.
   await waitFor(() => server.serverCloses() >= 1, 2000, "server-side close after hardCancel");
   assert.equal(server.stops(), 0, "a stop frame was sent during hardCancel");
-  // teardown was still pending, so the close event resolves it.
-  await within(handle.teardown, 2000, "teardown after hardCancel");
+  // Round 11: the local close after hardCancel REJECTS teardown as
+  // unconfirmed; it must not resolve it.
+  const teardownError = await within(rejectionOf(handle.teardown), 2000, "teardown after hardCancel");
+  assert.ok(
+    teardownError instanceof CopilotUnconfirmedTeardownError,
+    `expected CopilotUnconfirmedTeardownError after hardCancel, got ${String(teardownError)}`,
+  );
+  // The rejection is authoritative: a later re-read still rejects.
+  const stillError = await within(rejectionOf(handle.teardown), 1000, "teardown re-read");
+  assert.ok(stillError instanceof CopilotUnconfirmedTeardownError);
   server.close();
-  console.log("  ✓ C3 hardCancel (double call) kills the live turn; teardown resolves on close");
+  console.log("  ✓ C3/R11 hardCancel (double call) kills the live turn; close REJECTS teardown");
 }
 
 // ------------------------------------------------------------------ round 10, C4
 
 async function testRetryWrapperRejectsOnLingeringAttempt() {
-  // C4: attempt 1 fails retryably AFTER its handshake completed (handshake
-  // error frame), so its cleanup sends a stop frame on a still-open socket
-  // that the server ignores: attempt 1's teardown rejects at its grace
-  // expiry while attempt 2 already ran and completed cleanly. The wrapper
-  // teardown must REJECT on that first rejection even though attempt 2's
-  // teardown resolved and the wrapper settled fulfilled.
+  // Round 11 rewrote this test: the old scenario (handshake error frame,
+  // stop ignored) now RESOLVES attempt 1's teardown, because the handshake
+  // failed before any chat invocation was sent (nothing upstream exists).
+  // The lingering-attempt scenario under the pinned semantics is an attempt
+  // that fails AFTER its invocation was sent and whose close is
+  // unconfirmed: attempt 1 gets an error completion with a transient-looking
+  // reason (retryable), fails, and closes locally; that local close rejects
+  // its teardown as unconfirmed while attempt 2 already ran and completed
+  // cleanly. The wrapper teardown must REJECT on that first rejection even
+  // though attempt 2's teardown resolved and the wrapper settled fulfilled.
   const server = await startMockServer({
     reply: "end-of-request",
-    stop: "ignore",
-    handshakeErrorFirstConnection: true,
+    stop: "ack",
+    transientErrorFirstConnection: true,
   });
   let handle: CopilotTurnHandle | undefined;
   let text = "";
@@ -729,24 +835,24 @@ async function testRetryWrapperRejectsOnLingeringAttempt() {
   await within(runner, 8000, "wrapper runner promise");
   assert.equal(text, "Hola");
   assert.equal(server.connections(), 2, "expected exactly one retry");
-  // Attempt 2's socket closed cleanly long before attempt 1's grace expired.
-  await waitFor(() => server.serverCloses() >= 1, 2000, "attempt 2 socket close");
-  // Attempt 1 lingered past its grace: the wrapper teardown REJECTS.
+  // Attempt 1's post-invocation local close is unconfirmed: the wrapper
+  // teardown REJECTS with it.
   const teardownError = await within(rejectionOf(handle.teardown), 8000, "wrapper teardown");
   assert.ok(
-    teardownError instanceof CopilotTeardownTimeoutError,
-    `expected CopilotTeardownTimeoutError from the lingering attempt, got ${String(teardownError)}`,
+    teardownError instanceof CopilotUnconfirmedTeardownError,
+    `expected CopilotUnconfirmedTeardownError from the unconfirmed attempt, got ${String(teardownError)}`,
   );
-  assert.equal(server.stops(), 1, "attempt 1 never sent its stop frame");
   server.close();
-  console.log("  ✓ C4 retry: lingering attempt 1 rejects the wrapper teardown after attempt 2 done");
+  console.log("  ✓ C4/R11 retry: unconfirmed attempt 1 rejects the wrapper teardown after attempt 2 done");
 }
 
 async function testRetryWrapperHardCancel() {
-  // C4/C3: the wrapper's hardCancel fans out to the attempt, double call is
-  // idempotent. The attempt's transport dies without a stop frame, the
-  // wrapper settles cancelled (no retry: __CANCELLED__ is not retryable) and
-  // the wrapper teardown resolves once the attempt's close arrived.
+  // C4/C3, round 11: the wrapper's hardCancel fans out to the attempt,
+  // double call is idempotent. The attempt's transport dies without a stop
+  // frame, the wrapper settles cancelled (no retry: __CANCELLED__ is not
+  // retryable). Round 11: the attempt's local close after the hardCancel is
+  // unconfirmed, so the attempt teardown REJECTS and the wrapper teardown
+  // REJECTS with it (first rejection wins); it must not resolve.
   const server = await startMockServer({ reply: "partial", stop: "ack" });
   let handle: CopilotTurnHandle | undefined;
   let firstText: () => void = () => {};
@@ -779,9 +885,265 @@ async function testRetryWrapperHardCancel() {
   assert.equal(server.connections(), 1, "a retry ran despite the hard cancel");
   await waitFor(() => server.serverCloses() >= 1, 2000, "server-side close after hardCancel");
   assert.equal(server.stops(), 0, "a stop frame was sent during hardCancel");
-  await within(handle.teardown, 2000, "wrapper teardown after hardCancel");
+  // Round 11: the wrapper teardown REJECTS as unconfirmed, not resolves.
+  const teardownError = await within(rejectionOf(handle.teardown), 2000, "wrapper teardown");
+  assert.ok(
+    teardownError instanceof CopilotUnconfirmedTeardownError,
+    `expected CopilotUnconfirmedTeardownError after wrapper hardCancel, got ${String(teardownError)}`,
+  );
   server.close();
-  console.log("  ✓ C4 wrapper hardCancel (double call) kills the attempt; teardown resolves");
+  console.log("  ✓ C4/R11 wrapper hardCancel (double call) kills the attempt; teardown REJECTS");
+}
+
+// ------------------------------------------------------------------ round 11
+
+async function testErrorCompletionLocalCloseRejectsTeardown() {
+  // Round 11 C1: the server completes the chat invocation WITH an error
+  // after partial text. The client fails and closes the socket LOCALLY
+  // (the server had ended the turn, so no stop frame). That local close is
+  // neither a correlated stop-ack nor a normal completion followed by
+  // close, so teardown REJECTS as unconfirmed.
+  const server = await startMockServer({ reply: "partial", stop: "ack", errorCompletion: true });
+  let handle: CopilotTurnHandle | undefined;
+  let text = "";
+  const runner = streamCopilotTurn({
+    profile: makeProfile(server.port),
+    endpointBase: mockBase(server.port),
+    prompt: "PROMPT",
+    tone: null,
+    signal: new AbortController().signal,
+    callbacks: {
+      onText: (delta) => {
+        text += delta;
+      },
+    },
+    onTurnHandle: (h) => {
+      handle = h;
+    },
+  });
+  void runner.catch(() => {});
+  assert.ok(handle, "onTurnHandle did not fire");
+  const settledError = await within(rejectionOf(handle.settled), 5000, "settled");
+  assert.match((settledError as Error).message, /mock turn failure/);
+  assert.equal(text, "Hola");
+  assert.equal(server.stops(), 0, "a stop frame was sent after an error completion");
+  await waitFor(() => server.serverCloses() >= 1, 2000, "server-side close");
+  const teardownError = await within(rejectionOf(handle.teardown), 2000, "teardown");
+  assert.ok(
+    teardownError instanceof CopilotUnconfirmedTeardownError,
+    `expected CopilotUnconfirmedTeardownError for the local close, got ${String(teardownError)}`,
+  );
+  server.close();
+  console.log("  ✓ R11 error chat-completion -> local close without ack -> teardown REJECTS");
+}
+
+async function testErrorStopCompletionRejectsTeardown() {
+  // Round 11 C2: cancel -> stop frame -> the server answers with an
+  // ERROR-bearing completion for the stop invocation. That is not an ack:
+  // the stop was refused, the upstream operation may still be running, so
+  // teardown REJECTS as unconfirmed - on the error frame itself, not at the
+  // grace expiry and not as a timeout.
+  const server = await startMockServer({ reply: "partial", stop: "error-ack" });
+  const controller = new AbortController();
+  let handle: CopilotTurnHandle | undefined;
+  const runner = streamCopilotTurn({
+    profile: makeProfile(server.port),
+    endpointBase: mockBase(server.port),
+    prompt: "PROMPT",
+    tone: null,
+    signal: controller.signal,
+    stopGraceMs: TEST_GRACE_MS,
+    callbacks: {
+      onText: () => controller.abort(),
+    },
+    onTurnHandle: (h) => {
+      handle = h;
+    },
+  });
+  void runner.catch(() => {});
+  assert.ok(handle, "onTurnHandle did not fire");
+  const settledError = await within(rejectionOf(handle.settled), 5000, "settled");
+  assert.equal((settledError as Error).message, "__CANCELLED__");
+  const teardownError = await within(rejectionOf(handle.teardown), 5000, "teardown rejection");
+  assert.ok(
+    teardownError instanceof CopilotUnconfirmedTeardownError,
+    `expected CopilotUnconfirmedTeardownError for the error stop-completion, got ${String(teardownError)}`,
+  );
+  assert.ok(!(teardownError instanceof CopilotTeardownTimeoutError));
+  assert.equal(server.stops(), 1, "server never received the stop frame");
+  // Authoritative: the close that follows does not resolve it.
+  const stillError = await within(rejectionOf(handle.teardown), 1000, "teardown re-read");
+  assert.ok(stillError instanceof CopilotUnconfirmedTeardownError);
+  server.close();
+  console.log("  ✓ R11 error-bearing stop completion -> teardown REJECTS as unconfirmed");
+}
+
+async function testHardCancelDuringStopGraceRejects() {
+  // Round 11 C3: cancel -> stop frame sent, the server ignores it, the turn
+  // is inside the stop-grace wait (closing phase). A hardCancel there must
+  // terminate the socket IMMEDIATELY (not wait out the grace), and the
+  // resulting local close REJECTS teardown as unconfirmed - with
+  // CopilotUnconfirmedTeardownError, not the watchdog's timeout.
+  const server = await startMockServer({ reply: "partial", stop: "ignore" });
+  const controller = new AbortController();
+  let handle: CopilotTurnHandle | undefined;
+  const runner = streamCopilotTurn({
+    profile: makeProfile(server.port),
+    endpointBase: mockBase(server.port),
+    prompt: "PROMPT",
+    tone: null,
+    signal: controller.signal,
+    stopGraceMs: 2000, // long grace: proves the watchdog did not decide it
+    callbacks: {
+      onText: () => controller.abort(),
+    },
+    onTurnHandle: (h) => {
+      handle = h;
+    },
+  });
+  void runner.catch(() => {});
+  assert.ok(handle, "onTurnHandle did not fire");
+  const settledError = await within(rejectionOf(handle.settled), 5000, "settled");
+  assert.equal((settledError as Error).message, "__CANCELLED__");
+  await waitFor(() => server.stops() >= 1, 2000, "stop frame received");
+  const hardCancelAt = Date.now();
+  handle.hardCancel!();
+  const teardownError = await within(rejectionOf(handle.teardown), 2000, "teardown rejection");
+  assert.ok(
+    teardownError instanceof CopilotUnconfirmedTeardownError,
+    `expected CopilotUnconfirmedTeardownError, got ${String(teardownError)}`,
+  );
+  assert.ok(!(teardownError instanceof CopilotTeardownTimeoutError));
+  // The socket was terminated at once, far inside the 2 s grace.
+  assert.ok(
+    Date.now() - hardCancelAt < 1500,
+    "hardCancel did not terminate the socket immediately during the stop grace",
+  );
+  await waitFor(() => server.serverCloses() >= 1, 2000, "server-side close after hardCancel");
+  server.close();
+  console.log("  ✓ R11 hardCancel during stop-grace wait -> immediate terminate, teardown REJECTS");
+}
+
+async function testHardCancelDuringUpload() {
+  // Round 11 C3: hardCancel while an image upload is in flight. The upload
+  // fetch is aborted through the phase signal and the pre-socket exit
+  // fires: settled rejects as cancelled, teardown RESOLVES (no socket ever
+  // existed), and no connection reaches the server. The hung upload never
+  // answers, so only the hardCancel can end this test.
+  let handle: CopilotTurnHandle | undefined;
+  const server = await startMockServer({
+    reply: "partial",
+    stop: "ack",
+    hangUploads: true,
+    onUploadStart: () => handle?.hardCancel?.(),
+  });
+  const runner = streamCopilotTurn({
+    profile: makeProfile(server.port),
+    endpointBase: mockBase(server.port),
+    prompt: "PROMPT",
+    tone: null,
+    signal: new AbortController().signal,
+    images: [{ mimeType: "image/png", data: new Uint8Array([1, 2, 3, 4]) }],
+    callbacks: { onText: () => {} },
+    onTurnHandle: (h) => {
+      handle = h;
+    },
+  });
+  void runner.catch(() => {});
+  assert.ok(handle, "onTurnHandle did not fire");
+  const settledError = await within(rejectionOf(handle.settled), 5000, "settled");
+  assert.equal((settledError as Error).message, "__CANCELLED__");
+  await within(handle.teardown, 2000, "teardown (hardCancel during upload)");
+  assert.equal(server.connections(), 0, "a socket was opened despite the hardCancel");
+  assert.equal(server.stops(), 0, "a stop frame was sent without a socket");
+  server.close();
+  console.log("  ✓ R11 hardCancel during upload -> upload aborted, teardown resolves, no socket");
+}
+
+async function testWrapperHardCancelDuringBackoffBlocksRetry() {
+  // Round 11 C3: attempt 1 fails retryably BEFORE its invocation was sent
+  // (handshake error frame), so its teardown resolves (nothing upstream
+  // exists). The wrapper enters the retry backoff; a wrapper hardCancel
+  // there ends the backoff early and NO retry is dispatched.
+  const server = await startMockServer({
+    reply: "end-of-request",
+    stop: "ack",
+    handshakeErrorFirstConnection: true,
+  });
+  let handle: CopilotTurnHandle | undefined;
+  const runner = streamCopilotTurnWithRetry({
+    profile: makeProfile(server.port),
+    endpointBase: mockBase(server.port),
+    prompt: "PROMPT",
+    tone: null,
+    signal: new AbortController().signal,
+    retryDelayMs: 3000, // long backoff: proves the hardCancel ended it early
+    callbacks: { onText: () => {} },
+    onTurnHandle: (h) => {
+      handle = h;
+    },
+  });
+  void runner.catch(() => {});
+  assert.ok(handle, "onTurnHandle did not fire");
+  // Attempt 1 failed and sent its stop frame; the wrapper is in the backoff.
+  await waitFor(() => server.stops() >= 1, 5000, "attempt 1 stop frame");
+  const hardCancelAt = Date.now();
+  handle.hardCancel!();
+  handle.hardCancel!(); // idempotent
+  const settledError = await within(rejectionOf(handle.settled), 2000, "wrapper settled");
+  assert.equal((settledError as Error).message, "__CANCELLED__");
+  // The backoff was 3000 ms; the cancellation arrived far earlier.
+  assert.ok(
+    Date.now() - hardCancelAt < 2000,
+    "the wrapper hardCancel did not end the retry backoff early",
+  );
+  assert.equal(server.connections(), 1, "a retry was dispatched despite the wrapper hardCancel");
+  // Attempt 1's teardown resolved (no invocation was ever sent), so the
+  // wrapper teardown RESOLVES.
+  await within(handle.teardown, 2000, "wrapper teardown");
+  server.close();
+  console.log("  ✓ R11 wrapper hardCancel during backoff -> no retry dispatched; teardown resolves");
+}
+
+async function testRetryWrapperTeardownResolvesWhenAttemptsConfirm() {
+  // Round 11 wrapper happy path: attempt 1 fails retryably BEFORE its
+  // invocation was sent (handshake error frame), so its teardown resolves
+  // (nothing upstream exists); attempt 2 completes normally (final
+  // completion frame followed by the socket close), so its teardown
+  // resolves. The wrapper teardown RESOLVES once every attempt's teardown
+  // resolved.
+  const server = await startMockServer({
+    reply: "end-of-request",
+    stop: "ack",
+    handshakeErrorFirstConnection: true,
+  });
+  let handle: CopilotTurnHandle | undefined;
+  let text = "";
+  const runner = streamCopilotTurnWithRetry({
+    profile: makeProfile(server.port),
+    endpointBase: mockBase(server.port),
+    prompt: "PROMPT",
+    tone: null,
+    signal: new AbortController().signal,
+    retryDelayMs: 10,
+    callbacks: {
+      onText: (delta) => {
+        text += delta;
+      },
+    },
+    onTurnHandle: (h) => {
+      handle = h;
+    },
+  });
+  void runner.catch(() => {});
+  assert.ok(handle, "onTurnHandle did not fire");
+  await within(handle.settled, 8000, "wrapper settled");
+  await within(runner, 8000, "wrapper runner promise");
+  assert.equal(text, "Hola");
+  assert.equal(server.connections(), 2, "expected exactly one retry");
+  await within(handle.teardown, 8000, "wrapper teardown");
+  server.close();
+  console.log("  ✓ R11 retry wrapper happy path -> every attempt confirmed, teardown RESOLVES");
 }
 
 const tests: Array<[string, () => Promise<void>]> = [
@@ -789,15 +1151,21 @@ const tests: Array<[string, () => Promise<void>]> = [
   ["cancel -> no ack + open past grace -> teardown rejects", testCancelNoAckRejectsTeardown],
   ["normal completion -> teardown resolves", testNormalCompletionResolvesTeardown],
   ["teardown rejection does not settle the runner", testTeardownRejectionDoesNotTouchRunner],
-  ["retry wrapper exposes one handle", testRetryWrapperHandle],
+  ["retry wrapper: unconfirmed attempt rejects teardown", testRetryWrapperHandle],
   ["C1 pre-aborted signal settles both promises", testPreAbortedSignalSettlesBothPromises],
   ["C1 upload abort settles both promises", testUploadAbortSettlesBothPromises],
   ["C1 constructor throw settles both promises", testConstructorThrowSettlesBothPromises],
   ["C2 foreign stop-ack does not resolve teardown", testForeignStopAckDoesNotResolveTeardown],
   ["C3 watchdog rejection is authoritative", testWatchdogRejectionIsAuthoritative],
-  ["C3 hardCancel kills a live turn (double call)", testHardCancelKillsLiveTurn],
-  ["C4 retry wrapper rejects on a lingering attempt", testRetryWrapperRejectsOnLingeringAttempt],
-  ["C4 retry wrapper hardCancel (double call)", testRetryWrapperHardCancel],
+  ["C3/R11 hardCancel kills a live turn; close rejects", testHardCancelKillsLiveTurn],
+  ["C4/R11 retry wrapper rejects on an unconfirmed attempt", testRetryWrapperRejectsOnLingeringAttempt],
+  ["C4/R11 retry wrapper hardCancel (double call) rejects", testRetryWrapperHardCancel],
+  ["R11 error chat-completion local close rejects teardown", testErrorCompletionLocalCloseRejectsTeardown],
+  ["R11 error stop-completion rejects teardown", testErrorStopCompletionRejectsTeardown],
+  ["R11 hardCancel during stop-grace wait rejects", testHardCancelDuringStopGraceRejects],
+  ["R11 hardCancel during upload resolves teardown", testHardCancelDuringUpload],
+  ["R11 wrapper hardCancel during backoff blocks retry", testWrapperHardCancelDuringBackoffBlocksRetry],
+  ["R11 retry wrapper happy path resolves teardown", testRetryWrapperTeardownResolvesWhenAttemptsConfirm],
 ];
 
 let failures = 0;

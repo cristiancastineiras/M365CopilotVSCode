@@ -166,35 +166,51 @@ export interface StreamCallbacks {
  *
  * - `settled`: the runner promise. Fulfills when the turn completes, rejects
  *   when it fails or is cancelled.
- * - `teardown`: the REAL teardown signal. Resolves ONLY when the upstream
- *   websocket is confirmed closed or the server's stop-ack arrived after a
- *   cancellation (normal, uncancelled completion also resolves it, when the
- *   socket closes). The stop-ack counts only when it is the completion of
- *   THIS turn's stop invocation (correlated on its invocationId); a stale or
- *   foreign completion never resolves it. On every exit before the socket
- *   existed (upload abort, constructor throw, pre-aborted signal) it RESOLVES
- *   immediately: no transport ever existed. Rejects with
- *   {@link CopilotTeardownTimeoutError} when the transport is still open when
- *   the stop grace (STOP_GRACE_MS) expires; that rejection is authoritative
- *   and a later close event never overrides it. It never resolves on
- *   `settled` alone, and its rejection never settles the runner.
+ * - `teardown`: the REAL teardown signal (round-11 contract). RESOLVES only
+ *   on one of:
+ *     (a) a stop-ack frame correlated to THIS turn's stop invocation (the
+ *         completion frame carrying the stop invocation's own id, with no
+ *         error); a stale or foreign completion never resolves it;
+ *     (b) a normal end-of-turn completion (the server's final completion
+ *         frame: a completion or Close frame for the chat invocation, or its
+ *         EndOfRequest marker) FOLLOWED BY the socket close;
+ *     (c) an exit where no chat invocation ever left on the transport (the
+ *         pre-socket exits: upload abort, constructor throw, pre-aborted
+ *         signal; and pre-invocation failures such as a refused upgrade or a
+ *         handshake timeout): no upstream operation exists to confirm.
+ *   A socket close ALONE never resolves it. Any other close REJECTS it with
+ *   {@link CopilotUnconfirmedTeardownError}: a local close/terminate without
+ *   a correlated ack (including the close that follows a `hardCancel`), a
+ *   bare remote close with no final completion frame, or an error-bearing
+ *   stop completion. The stop grace (STOP_GRACE_MS) expiring with the
+ *   transport still open REJECTS it with {@link CopilotTeardownTimeoutError}.
+ *   Every rejection is authoritative: a later close or ack never overrides
+ *   it. It never resolves on `settled` alone, and its rejection never
+ *   settles the runner.
  * - `hardCancel`: idempotent force-cancel of the transport (see the member).
  *
  * A consumer that quarantines a conversation key (the local server) releases
  * it only when `teardown` has RESOLVED: never on `settled` alone, never on a
- * TTL, never on a teardown rejection.
+ * TTL, never on a teardown rejection. A local socket close proves nothing
+ * about the upstream operation, which is why only the server's own frames
+ * (the correlated stop-ack, the final completion frame) can confirm teardown.
  */
 export interface CopilotTurnHandle {
   settled: Promise<void>;
   teardown: Promise<void>;
   /**
-   * Round-10 C3: idempotent force-cancel. Kills this turn's transport NOW:
-   * terminates the socket without waiting for a stop-ack or the stop grace,
-   * and settles the runner as cancelled (`__CANCELLED__`). Safe to call any
-   * number of times, before or after either promise settled; every call after
-   * the first is a no-op. The socket's close event resolves `teardown` when it
-   * is still pending; an earlier teardown REJECTION is authoritative and is
-   * never overridden by a later close or hardCancel.
+   * Round-10 C3, round-11 C3: idempotent force-cancel. Kills this turn's
+   * transport NOW: terminates the socket without waiting for a stop-ack or
+   * the stop grace, and settles the runner as cancelled (`__CANCELLED__`).
+   * Safe to call any number of times, before or after either promise
+   * settled; every call after the first is a no-op. Effective during every
+   * phase: the uploads (the in-flight upload fetches are aborted), the
+   * closing phases (the stop-grace wait and a close handshake in progress;
+   * the socket is terminated even while CLOSING), and the retry wrapper's
+   * backoff (no further attempt is dispatched after a wrapper hardCancel).
+   * The local close that follows REJECTS `teardown` as unconfirmed (a local
+   * close proves nothing about the upstream operation); an earlier teardown
+   * REJECTION is authoritative and is never overridden.
    *
    * Optional in the type so consumers pinned to the round-9 shape
    * (`{ settled, teardown }`) keep compiling; `streamCopilotTurn` and
@@ -301,6 +317,28 @@ export class CopilotTeardownTimeoutError extends CopilotClientError {
     super(
       `stop grace expired after ${graceMs} ms with the socket still open; upstream teardown unconfirmed`,
     );
+  }
+}
+
+/**
+ * Round-11: the transport ended WITHOUT proof that the upstream operation
+ * stopped. Covers every close that is neither a correlated stop-ack nor a
+ * normal end-of-turn completion followed by the socket close: a local
+ * close/terminate without a correlated ack (including the close that follows
+ * a hardCancel), a bare remote close with no final completion frame, and an
+ * error-bearing stop completion (the server refused or failed the stop, so
+ * the operation may still be running). This is the rejection
+ * {@link CopilotTurnHandle.teardown} carries for those cases, and a consumer
+ * must not release a quarantined conversation key on it. Distinct from
+ * {@link CopilotTeardownTimeoutError}, which is the stop grace expiring with
+ * the socket still open.
+ */
+export class CopilotUnconfirmedTeardownError extends CopilotClientError {
+  /** Why the teardown could not be confirmed, for diagnostics. */
+  readonly reason: string;
+  constructor(reason: string) {
+    super(`upstream teardown unconfirmed: ${reason}`);
+    this.reason = reason;
   }
 }
 
@@ -698,10 +736,10 @@ export function createCopilotConversation(): CopilotConversation {
  *
  * The returned promise is the runner promise (`settled` in the shared
  * contract). The real teardown signal travels through the `onTurnHandle`
- * option: `teardown` resolves only when the upstream socket is confirmed
- * closed or the server's stop-ack arrived, and rejects with
- * {@link CopilotTeardownTimeoutError} when the transport is still open at the
- * stop-grace expiry. See {@link CopilotTurnHandle}.
+ * option: `teardown` resolves only on a correlated stop-ack, on a normal
+ * end-of-turn completion followed by the socket close, or when no chat
+ * invocation ever left on the transport; any other close rejects it as
+ * unconfirmed. See {@link CopilotTurnHandle} for the full contract.
  */
 export async function streamCopilotTurn(options: {
   profile: CopilotProfile;
@@ -853,6 +891,22 @@ export async function streamCopilotTurn(options: {
     debug(scope, `teardown: rejected (${why}) ${since()}`);
     rejectTeardown(error);
   };
+  // Round-11 C1: the teardown resolution state. `normalCompletion` is set
+  // when the server's final completion frame ended the turn normally (see
+  // the onComplete handler below); `invocationSent` when the chat invocation
+  // left on this transport. A socket close resolves teardown only when
+  // normalCompletion holds (normal completion followed by close) or when no
+  // invocation was ever sent (no upstream operation exists to confirm); any
+  // other close rejects it as unconfirmed.
+  let normalCompletion = false;
+  let invocationSent = false;
+  // Round-11 C3: hardCancel must be effective DURING the upload phase, not
+  // only after it, so the uploads wait on a phase signal that aborts on
+  // either the caller's signal or a hardCancel request.
+  const phaseController = new AbortController();
+  const onCallerAbort = () => phaseController.abort();
+  if (signal.aborted) phaseController.abort();
+  else signal.addEventListener("abort", onCallerAbort, { once: true });
   // Round-10 C3: the consumer's force-cancel. Idempotent. Before the socket
   // exists it only records the request (the pre-socket exits below honor it);
   // once runTurn has wired `hardCancelTransport`, it terminates the socket.
@@ -862,6 +916,8 @@ export async function streamCopilotTurn(options: {
     if (hardCancelRequested) return;
     hardCancelRequested = true;
     debug(scope, `hardCancel requested ${since()}`);
+    // Round-11 C3: interrupt the upload phase too, if it is still running.
+    phaseController.abort();
     hardCancelTransport?.();
   };
   const stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
@@ -894,7 +950,7 @@ export async function streamCopilotTurn(options: {
       profile,
       conversationId,
       scenario: scenario.scenario,
-      signal,
+      signal: phaseController.signal,
       scope,
       onSkipped: (reason) => {
         log(t("log.imageSkipped", reason));
@@ -908,7 +964,7 @@ export async function streamCopilotTurn(options: {
       files: options.files ?? [],
       graphAccessToken: options.graphAccessToken,
       driveBaseUrl: options.driveBaseUrl,
-      signal,
+      signal: phaseController.signal,
       scope,
       onSkipped: (reason) => {
         log(t("log.fileSkipped", reason));
@@ -919,6 +975,10 @@ export async function streamCopilotTurn(options: {
     rejectSettled(error instanceof Error ? error : new Error(String(error)));
     resolveTeardownOnce("upload phase threw before the socket existed");
     return settledPromise;
+  } finally {
+    // The upload phase is over; the caller's signal no longer needs to
+    // drive the phase controller (runTurn wires its own abort listener).
+    signal.removeEventListener("abort", onCallerAbort);
   }
   if (signal.aborted || hardCancelRequested) {
     // Cancelled (or hard-cancelled) before the socket existed: nothing
@@ -951,13 +1011,30 @@ export async function streamCopilotTurn(options: {
     resolveTeardownOnce("the WebSocket constructor threw");
     return settledPromise;
   }
-  // The real teardown signal: the socket being confirmed closed resolves
-  // `teardown` on every path (normal completion, cancel, failure). Attached
+  // Round-11 C1: a socket close ALONE never resolves `teardown`. Attached
   // here, before the runner's own handlers, so no exit path can leave it
-  // pending. Once teardown has REJECTED (watchdog expiry) this is a no-op:
-  // the rejection is authoritative.
+  // pending. It resolves only when the server's final completion frame
+  // already ended the turn (normal completion followed by close) or when no
+  // chat invocation ever left on this transport (nothing upstream exists).
+  // Any other close - a local close/terminate without a correlated stop-ack
+  // (including the close that follows a hardCancel), or a bare remote close
+  // with no final completion frame - leaves the upstream operation
+  // unconfirmed, so teardown REJECTS. Once teardown has been decided (ack,
+  // watchdog rejection, error stop-completion) this is a no-op: the earlier
+  // decision is authoritative.
   ws.once("close", () => {
-    resolveTeardownOnce("socket confirmed closed");
+    if (normalCompletion) {
+      resolveTeardownOnce("normal completion followed by socket close");
+    } else if (!invocationSent) {
+      resolveTeardownOnce("socket closed before any chat invocation was sent");
+    } else {
+      rejectTeardownOnce(
+        new CopilotUnconfirmedTeardownError(
+          "socket close without a correlated stop-ack or a final completion frame",
+        ),
+        "socket close without confirmation",
+      );
+    }
   });
   debug(scope, "WebSocket created, upgrading", () => ({
     url: redactUrl(url),
@@ -1097,6 +1174,12 @@ export async function streamCopilotTurn(options: {
       summary.chars = totalEmittedChars;
       debug(scope, `turn summary: ${summary.line()}`, () => summary.toJSON());
       cleanup(!serverEnded);
+      // Round-11 C1: no chat invocation ever left on this transport, so no
+      // upstream operation exists to confirm. Resolve teardown now instead
+      // of waiting for a close event that may never come (a refused
+      // WebSocket upgrade emits none).
+      if (!invocationSent)
+        resolveTeardownOnce("failed before any chat invocation was sent");
       reject(error);
     };
 
@@ -1191,11 +1274,15 @@ export async function streamCopilotTurn(options: {
       log(t("log.turnStoppedEarly", totalEmittedChars));
       succeed(true);
     };
-    // Round-10 C3: the transport half of hardCancel, wired now that the
-    // socket and the runner's settle functions exist. fail() runs first so
-    // the runner settles as cancelled; cleanup sees hardCancelRequested and
-    // leaves the socket alone, then terminate() kills it outright (no stop
-    // frame, no graceful close handshake to ignore).
+    // Round-10 C3, round-11 C3: the transport half of hardCancel, wired now
+    // that the socket and the runner's settle functions exist. fail() runs
+    // first so the runner settles as cancelled; cleanup sees
+    // hardCancelRequested and leaves the socket alone, then terminate()
+    // kills it outright (no stop frame, no graceful close handshake to
+    // ignore). Round-11: the terminate happens in every state but CLOSED,
+    // including CLOSING, so a hardCancel during a close handshake or the
+    // stop-grace wait kills the transport immediately instead of waiting
+    // out a handshake the server may ignore.
     hardCancelTransport = () => {
       if (stopTimer) {
         clearTimeout(stopTimer);
@@ -1203,7 +1290,7 @@ export async function streamCopilotTurn(options: {
       }
       if (!settled) fail(new CopilotClientError("__CANCELLED__"));
       try {
-        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        if (ws.readyState !== WebSocket.CLOSED) {
           debug(
             scope,
             `hardCancel: terminating the socket (readyState ${ws.readyState}) ${since()}`,
@@ -1214,6 +1301,9 @@ export async function streamCopilotTurn(options: {
         /* ignore */
       }
     };
+    // A hardCancel requested before this transport was wired (during the
+    // uploads) is honored the moment the transport exists.
+    if (hardCancelRequested) hardCancelTransport();
     if (signal.aborted) {
       onAbort();
       return;
@@ -1341,14 +1431,29 @@ export async function streamCopilotTurn(options: {
         // Our side already ended the turn. After a stop, only the completion
         // of OUR stop invocation is the ack (round-10 C2): a stale or foreign
         // completion (another invocationId, e.g. the chat turn's own) must
-        // not confirm teardown. The socket close always resolves it.
+        // not confirm teardown. Round-11 C2: an error-bearing completion of
+        // our stop invocation is not an ack either - the stop was refused or
+        // failed, so the upstream operation may still be running and
+        // teardown REJECTS as unconfirmed.
         if (settled) {
           if (stopSent && frame.type === 3) {
             if (frame.invocationId === STOP_INVOCATION_ID) {
-              // The server's completion for our stop invocation is its ack:
-              // the upstream operation is confirmed dead. `teardown` resolves
-              // on the ack itself, without waiting for the socket close.
-              resolveTeardownOnce("stop ack received");
+              if (frame.error) {
+                rejectTeardownOnce(
+                  new CopilotUnconfirmedTeardownError(
+                    `the stop invocation completed with an error: ${String(frame.error)}`,
+                  ),
+                  "error-bearing stop completion",
+                );
+              } else {
+                // The server's completion for our stop invocation is its
+                // ack: the upstream operation is confirmed dead. `teardown`
+                // resolves on the ack itself, without waiting for the socket
+                // close.
+                resolveTeardownOnce("stop ack received");
+              }
+              // Reap the transport either way; the stop-grace watchdog
+              // remains as the backstop that force-terminates it.
               ws.close();
             } else {
               debug(
@@ -1371,6 +1476,9 @@ export async function streamCopilotTurn(options: {
             return;
           }
           log(t("log.sendingInvocation"));
+          // Round-11 C1: from this point on an upstream operation may exist,
+          // so a bare socket close can no longer confirm teardown.
+          invocationSent = true;
           sendInvocation(
             send,
             profile,
@@ -1432,7 +1540,14 @@ export async function streamCopilotTurn(options: {
               emit(text);
             }
           },
-          onComplete: () => succeed(),
+          // Round-11 C1: the server's final completion frame (a completion
+          // or Close frame for the chat invocation, or its EndOfRequest
+          // marker) ended the turn normally. A socket close after this
+          // resolves teardown; one without it never does.
+          onComplete: () => {
+            normalCompletion = true;
+            succeed();
+          },
           onError: fail,
           onRejected: rejected,
           onServiceResult: (result) => {
@@ -1993,11 +2108,14 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  *
  * The `onTurnHandle` option gives the consumer ONE handle for the whole
  * wrapper: `settled` is the wrapper's own outcome, and `teardown` resolves
- * only when EVERY attempt's transport is confirmed closed (a retried
- * attempt's socket can still be inside its stop grace when the next attempt
- * starts) and rejects as soon as any attempt's teardown rejects. `hardCancel`
- * force-cancels every attempt's transport, including a retry that starts
- * after the call.
+ * only when EVERY attempt's teardown resolved under the round-11 contract
+ * (a correlated stop-ack, a normal completion followed by close, or no
+ * invocation ever sent; a retried attempt's socket can still be inside its
+ * stop grace when the next attempt starts) and rejects as soon as any
+ * attempt's teardown rejects. `hardCancel` force-cancels every attempt's
+ * transport, ends the retry backoff wait early, and blocks any further
+ * attempt from being dispatched, including a retry that would start after
+ * the call.
  */
 export async function streamCopilotTurnWithRetry(
   options: Parameters<typeof streamCopilotTurn>[0] & { retryDelayMs?: number },
@@ -2037,14 +2155,23 @@ export async function streamCopilotTurnWithRetry(
     wrapperTeardownDecided = true;
     resolveTeardown();
   };
-  // Round-10 C3/C4: the wrapper's hardCancel fans out to every attempt.
-  // Idempotent at the wrapper level too; an attempt that starts LATER (the
-  // retry) is hard-cancelled the moment its handle arrives.
+  // Round-10 C3/C4, round-11 C3: the wrapper's hardCancel fans out to every
+  // attempt, ends the retry backoff wait early, and blocks any further
+  // attempt from being dispatched. Idempotent at the wrapper level too; an
+  // attempt that starts LATER (the retry) is hard-cancelled the moment its
+  // handle arrives.
   const attemptHardCancels: Array<() => void> = [];
   let wrapperHardCancelRequested = false;
+  // The backoff wait aborts on either the caller's signal or a wrapper
+  // hardCancel, so a hardCancel during the backoff takes effect immediately.
+  const backoffController = new AbortController();
+  const onOuterAbort = () => backoffController.abort();
+  if (options.signal.aborted) backoffController.abort();
+  else options.signal.addEventListener("abort", onOuterAbort, { once: true });
   const hardCancel = (): void => {
     if (wrapperHardCancelRequested) return;
     wrapperHardCancelRequested = true;
+    backoffController.abort();
     for (const cancel of attemptHardCancels) cancel();
   };
   try {
@@ -2093,14 +2220,25 @@ export async function streamCopilotTurnWithRetry(
     try {
       await streamCopilotTurn(attemptOptions);
     } catch (error) {
-      if (emittedAny || options.signal.aborted || !isRetryableClientError(error)) throw error;
+      // Round-11 C3: a wrapper hardCancel blocks the retry outright.
+      if (
+        emittedAny ||
+        options.signal.aborted ||
+        wrapperHardCancelRequested ||
+        !isRetryableClientError(error)
+      )
+        throw error;
       log(t("log.retrying", error instanceof Error ? error.message : String(error)));
       debug(
         "ws",
         `retrying the turn once in ${options.retryDelayMs ?? 1200} ms (nothing had been shown yet)`,
         error,
       );
-      await delay(options.retryDelayMs ?? 1200, options.signal);
+      // The backoff wait ends early on a wrapper hardCancel (or the caller's
+      // abort), and the flag is checked again before the retry is dispatched:
+      // no further attempt after a wrapper hardCancel.
+      await delay(options.retryDelayMs ?? 1200, backoffController.signal);
+      if (wrapperHardCancelRequested) throw new CopilotClientError("__CANCELLED__");
       if (options.signal.aborted) throw error;
       await streamCopilotTurn(attemptOptions);
     }
