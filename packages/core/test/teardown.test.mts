@@ -80,6 +80,33 @@
  *   5/12 above were updated to the round-12 contract: an attempt whose
  *   teardown rejects now SKIPS the retry (previously the retry ran anyway).
  *
+ *   round 13 (workstream C, wire evidence + retry proof + liveness):
+ *   C1 25. the mock "ack" now mirrors the REAL captured BizChat stop-ack
+ *                                                  shape (round-13 live
+ *                                                  capture: no `error` field,
+ *                                                  result.result.value
+ *                                                  "Success"); a stop
+ *                                                  completion with an
+ *                                                  explicit non-Success
+ *                                                  result value and no error
+ *                                                  field REJECTS teardown
+ *   C2 26. the onInvocationSent seam fires exactly when the chat invocation
+ *                                                  leaves, after handle
+ *                                                  delivery, and never on a
+ *                                                  pre-invocation failure
+ *      27. retry gate fails closed on the old-core shape (invocation sent,
+ *                                                  no handle delivered): no
+ *                                                  attempt 2, wrapper
+ *                                                  teardown REJECTS
+ *      28. control: no invocation and no handle -> the no-handle path still
+ *                                                  retries after the backoff
+ *   C3 29. caller signal abort while the retry gate is pending -> gate wait
+ *                                                  ends early, no retry
+ *      30. wrapper hardCancel while the retry gate is pending -> gate wait
+ *                                                  ends early, no retry,
+ *                                                  attempt transport killed,
+ *                                                  wrapper teardown REJECTS
+ *
  * Grace-dependent tests use the `stopGraceMs` test seam (hundreds of ms)
  * instead of waiting out the real 2 s STOP_GRACE_MS.
  *
@@ -144,7 +171,7 @@ function botUpdate(messages: unknown[]): string {
 }
 
 type Reply = "partial" | "end-of-request";
-type StopBehavior = "ack" | "ignore" | "foreign-ack" | "error-ack" | "noid-ack";
+type StopBehavior = "ack" | "ignore" | "foreign-ack" | "error-ack" | "noid-ack" | "badvalue-ack";
 
 interface MockServer {
   port: number;
@@ -169,16 +196,21 @@ interface MockServer {
  * generating (no end marker), so a cancel still has a live upstream operation
  * to stop; "end-of-request" finishes the turn normally. `stop` controls the
  * answer to the stop frame: "ack" echoes a completion with the stop frame's
- * own invocationId (the real server's behavior), "ignore" keeps the socket
- * open and says nothing, "foreign-ack" sends a completion for the CHAT
+ * own invocationId shaped like the REAL captured BizChat stop-ack (round-13
+ * C1 live capture: no `error` field, `result.result.value` "Success" with the
+ * "Stop requested. StopReason: ClientRequested" message), "ignore" keeps the
+ * socket open and says nothing, "foreign-ack" sends a completion for the CHAT
  * invocation (id "0") instead, a stale/foreign ack that must not confirm
- * teardown, and "error-ack" sends a completion for the stop invocation
+ * teardown, "error-ack" sends a completion for the stop invocation
  * carrying an `error` FIELD (the value configurable through `stopErrorValue`,
  * so falsy values like null, "", 0 and {} can be tested: field presence, not
- * truthiness, must reject teardown), and "noid-ack" sends a completion with
+ * truthiness, must reject teardown), "noid-ack" sends a completion with
  * NO invocationId at all, which must not be mistaken for the stop-ack
- * either. `stopAckDelayMs` delays the "ack" answer, so a test can hold an
- * attempt's teardown pending past the retry backoff. `failFirstConnection`
+ * either, and "badvalue-ack" sends a completion for the stop invocation
+ * with NO error field but an explicit non-"Success" result value, which
+ * must reject teardown as unconfirmed (round-13 C1: the captured success
+ * value is exactly "Success"). `stopAckDelayMs` delays the "ack" answer, so a
+ * test can hold an attempt's teardown pending past the retry backoff. `failFirstConnection`
  * closes the first socket right after the handshake ack, without any chat
  * content (a retryable failure whose close is unconfirmed under round 11: the
  * invocation was sent). `handshakeErrorFirstConnection` answers the first
@@ -208,6 +240,8 @@ function startMockServer(options: {
   stopErrorValue?: unknown;
   stopAckDelayMs?: number;
   onUploadStart?: () => void;
+  /** Called when a chat invocation frame arrives (round-13 C2 ordering test). */
+  onChatInvocation?: () => void;
 }): Promise<MockServer> {
   return new Promise((resolve) => {
     let stops = 0;
@@ -274,11 +308,28 @@ function startMockServer(options: {
             stops++;
             if (options.stop === "ack") {
               // The server's completion for the stop invocation is its ack;
-              // it echoes the invocationId the stop frame carried. Optional
-              // delay, so a test can hold the client's teardown pending.
+              // it echoes the invocationId the stop frame carried. Shaped
+              // like the REAL captured BizChat stop-ack (round-13 C1 live
+              // capture, both cancel paths): no `error` field, and
+              // result.result.value "Success" with the stop message.
+              // Optional delay, so a test can hold the client's teardown
+              // pending.
               const sendAck = () => {
                 stopAckAt = Date.now();
-                socket.send(JSON.stringify({ type: 3, invocationId: frame.invocationId }) + RS);
+                socket.send(
+                  JSON.stringify({
+                    type: 3,
+                    invocationId: frame.invocationId,
+                    result: {
+                      conversationId: "00000000-0000-0000-0000-000000000000",
+                      result: {
+                        value: "Success",
+                        message: "Stop requested. StopReason: ClientRequested",
+                        serviceVersion: "1.0.03640.75410",
+                      },
+                    },
+                  }) + RS,
+                );
               };
               if (options.stopAckDelayMs) setTimeout(sendAck, options.stopAckDelayMs);
               else sendAck();
@@ -308,9 +359,24 @@ function startMockServer(options: {
               // A completion with NO invocationId: must not be mistaken for
               // the stop-ack either.
               socket.send(JSON.stringify({ type: 3 }) + RS);
+            } else if (options.stop === "badvalue-ack") {
+              // Round-13 C1: a completion for the stop invocation with NO
+              // error field but an explicit non-"Success" result value.
+              // The captured success ack reports value "Success", so an
+              // explicit different value is affirmative evidence the stop
+              // did not succeed: teardown must REJECT as unconfirmed.
+              socket.send(
+                JSON.stringify({
+                  type: 3,
+                  invocationId: frame.invocationId,
+                  result: { result: { value: "Failed", message: "mock stop failure" } },
+                }) + RS,
+              );
             }
             continue;
           }
+
+          if (frame.target === "chat") options.onChatInvocation?.();
 
           if (
             frame.target === "chat" &&
@@ -1485,6 +1551,295 @@ async function testConfirmedAckThenHardCancelDecidesOnce() {
   console.log("  ✓ R12 C5 confirmed ack then hardCancel: one teardown decision, no state change");
 }
 
+// ------------------------------------------------------------------ round 13
+
+async function testStopAckRejectsOnNonSuccessResultValue() {
+  // Round-13 C1: wire evidence (two live captures, one per cancel path)
+  // shows the real success stop-ack carries NO error field and
+  // result.result.value "Success". A correlated stop completion with no
+  // error field but an explicit non-Success result value is affirmative
+  // evidence the stop did not succeed: teardown must REJECT as unconfirmed
+  // on the frame itself, not resolve as an ack.
+  const server = await startMockServer({ reply: "partial", stop: "badvalue-ack" });
+  const controller = new AbortController();
+  let handle: CopilotTurnHandle | undefined;
+  const runner = streamCopilotTurn({
+    profile: makeProfile(server.port),
+    endpointBase: mockBase(server.port),
+    prompt: "PROMPT",
+    tone: null,
+    signal: controller.signal,
+    stopGraceMs: TEST_GRACE_MS,
+    callbacks: {
+      onText: () => controller.abort(),
+    },
+    onTurnHandle: (h) => {
+      handle = h;
+    },
+  });
+  void runner.catch(() => {});
+  assert.ok(handle, "onTurnHandle did not fire");
+  const settledError = await within(rejectionOf(handle.settled), 5000, "settled");
+  assert.equal((settledError as Error).message, "__CANCELLED__");
+  const cancelledAt = Date.now();
+  const teardownError = await within(rejectionOf(handle.teardown), 5000, "teardown rejection");
+  assert.ok(
+    teardownError instanceof CopilotUnconfirmedTeardownError,
+    `expected CopilotUnconfirmedTeardownError, got ${String(teardownError)}`,
+  );
+  assert.ok(!(teardownError instanceof CopilotTeardownTimeoutError));
+  // The rejection came on the frame itself, well inside the grace.
+  assert.ok(
+    Date.now() - cancelledAt < TEST_GRACE_MS - 100,
+    "teardown rejected at the grace expiry, not on the frame",
+  );
+  assert.match((teardownError as Error).message, /Failed/);
+  assert.equal(server.stops(), 1, "server never received the stop frame");
+  server.close();
+  console.log("  ✓ R13 C1 stop completion with non-Success result value rejects teardown");
+}
+
+async function testInvocationSentSeamFiresExactlyAtInvocation() {
+  // Round-13 C2: the onInvocationSent seam must fire exactly when the chat
+  // invocation leaves the transport - after handle delivery (onTurnHandle
+  // fires synchronously before any transport work) and before the server
+  // receives the frame - and never on a pre-invocation failure. This is the
+  // invariant the no-handle retry path relies on: an invocation sent
+  // implies a handle was already delivered.
+  const events: string[] = [];
+  const server = await startMockServer({
+    reply: "end-of-request",
+    stop: "ack",
+    onChatInvocation: () => events.push("server-receipt"),
+  });
+  await streamCopilotTurn({
+    profile: makeProfile(server.port),
+    endpointBase: mockBase(server.port),
+    prompt: "PROMPT",
+    tone: null,
+    signal: new AbortController().signal,
+    callbacks: { onText: () => {} },
+    onTurnHandle: () => events.push("handle"),
+    onInvocationSent: () => events.push("invocationSent"),
+  });
+  assert.deepEqual(events, ["handle", "invocationSent", "server-receipt"]);
+  server.close();
+
+  // A pre-invocation failure (handshake refused): the seam must NOT fire.
+  const server2 = await startMockServer({
+    reply: "end-of-request",
+    stop: "ack",
+    handshakeErrorFirstConnection: true,
+  });
+  let seamFired = false;
+  await assert.rejects(
+    within(
+      streamCopilotTurn({
+        profile: makeProfile(server2.port),
+        endpointBase: mockBase(server2.port),
+        prompt: "PROMPT",
+        tone: null,
+        signal: new AbortController().signal,
+        callbacks: { onText: () => {} },
+        onInvocationSent: () => {
+          seamFired = true;
+        },
+      }),
+      5000,
+      "handshake-refused turn",
+    ),
+  );
+  assert.equal(seamFired, false, "the seam fired although no invocation was sent");
+  server2.close();
+  console.log("  ✓ R13 C2 onInvocationSent fires exactly at invocation, after handle delivery");
+}
+
+async function testRetryGateFailsClosedWhenInvocationSentWithoutHandle() {
+  // Round-13 C2, the old-core shape the round-12 review flagged: an attempt
+  // that SENT an invocation but delivered NO handle (simulated through the
+  // attemptRunner test seam). The wrapper must not dispatch attempt 2, must
+  // fail with attempt 1's own error, and its teardown must REJECT as
+  // unconfirmed (a consumer releases a quarantined conversation key only on
+  // a teardown resolution, and here the upstream operation's death is
+  // unconfirmed).
+  let calls = 0;
+  const fakeRunner: typeof streamCopilotTurn = async (opts) => {
+    calls++;
+    opts.onInvocationSent?.(); // an invocation left on the transport
+    // no onTurnHandle call: the handle was lost (the old-core shape)
+    throw new CopilotClientError("transient mock failure");
+  };
+  let handle: CopilotTurnHandle | undefined;
+  const runner = streamCopilotTurnWithRetry({
+    profile: makeProfile(1),
+    prompt: "PROMPT",
+    tone: null,
+    signal: new AbortController().signal,
+    retryDelayMs: 10,
+    attemptRunner: fakeRunner,
+    callbacks: { onText: () => {} },
+    onTurnHandle: (h) => {
+      handle = h;
+    },
+  });
+  void runner.catch(() => {});
+  assert.ok(handle, "onTurnHandle did not fire");
+  const settledError = await within(rejectionOf(handle.settled), 5000, "wrapper settled");
+  assert.match((settledError as Error).message, /transient mock failure/);
+  assert.equal(
+    calls,
+    1,
+    "a second attempt was dispatched after an invocation was sent without a handle",
+  );
+  const teardownError = await within(rejectionOf(handle.teardown), 5000, "wrapper teardown");
+  assert.ok(
+    teardownError instanceof CopilotUnconfirmedTeardownError,
+    `expected CopilotUnconfirmedTeardownError, got ${String(teardownError)}`,
+  );
+  console.log("  ✓ R13 C2 retry gate fails closed: invocation sent, no handle -> no attempt 2");
+}
+
+async function testRetryGateStillRetriesWhenNothingWasSent() {
+  // Round-13 C2 control: an attempt that failed BEFORE any transport work
+  // (no invocation, no handle) still retries after the backoff - the
+  // fail-closed guard must not disable legitimate pre-transport retries.
+  let calls = 0;
+  const fakeRunner: typeof streamCopilotTurn = async () => {
+    calls++;
+    if (calls === 1) throw new CopilotClientError("transient mock failure");
+    // attempt 2 succeeds (and delivers no handle either)
+  };
+  let handle: CopilotTurnHandle | undefined;
+  const runner = streamCopilotTurnWithRetry({
+    profile: makeProfile(1),
+    prompt: "PROMPT",
+    tone: null,
+    signal: new AbortController().signal,
+    retryDelayMs: 10,
+    attemptRunner: fakeRunner,
+    callbacks: { onText: () => {} },
+    onTurnHandle: (h) => {
+      handle = h;
+    },
+  });
+  assert.ok(handle, "onTurnHandle did not fire");
+  await within(runner, 5000, "wrapper runner");
+  await within(handle.settled, 5000, "wrapper settled");
+  assert.equal(calls, 2, "the no-handle pre-transport retry did not run");
+  // Nothing upstream ever existed, so the wrapper teardown RESOLVES.
+  await within(handle.teardown, 5000, "wrapper teardown");
+  console.log("  ✓ R13 C2 control: no invocation and no handle -> retry still runs");
+}
+
+async function testCallerAbortDuringPendingRetryGateBlocksRetry() {
+  // Round-13 C3: attempt 1 fails retryably with its turn still live
+  // server-side (transient result frame, stop ignored), so its teardown
+  // stays PENDING past the 50 ms backoff - the wrapper is inside the retry
+  // gate, waiting on the teardown outcome. The CALLER'S signal aborts
+  // there: the gate wait must end early, NO retry is dispatched, and the
+  // wrapper fails with attempt 1's own error.
+  const server = await startMockServer({
+    reply: "end-of-request",
+    stop: "ignore",
+    transientResultFirstConnection: true,
+  });
+  const caller = new AbortController();
+  let handle: CopilotTurnHandle | undefined;
+  const runner = streamCopilotTurnWithRetry({
+    profile: makeProfile(server.port),
+    endpointBase: mockBase(server.port),
+    prompt: "PROMPT",
+    tone: null,
+    signal: caller.signal,
+    retryDelayMs: 50,
+    stopGraceMs: 2000, // long grace: without the abort the gate would wait on it
+    callbacks: { onText: () => {} },
+    onTurnHandle: (h) => {
+      handle = h;
+    },
+  });
+  void runner.catch(() => {});
+  assert.ok(handle, "onTurnHandle did not fire");
+  await waitFor(() => server.stops() >= 1, 5000, "attempt 1 stop frame");
+  // Past the backoff (50 ms), well inside the grace (2000 ms): in the gate.
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(server.connections(), 1, "attempt 2 dispatched while the gate was pending");
+  const abortedAt = Date.now();
+  caller.abort();
+  const settledError = await within(rejectionOf(handle.settled), 2000, "wrapper settled");
+  assert.ok(settledError instanceof CopilotClientError);
+  assert.match((settledError as Error).message, /capacity exceeded/);
+  assert.ok(
+    Date.now() - abortedAt < 1500,
+    "the caller abort did not end the retry-gate wait early",
+  );
+  assert.equal(server.connections(), 1, "a retry was dispatched after the caller abort");
+  // Attempt 1's teardown still rejects at its grace expiry (the stop was
+  // ignored): the wrapper teardown carries that rejection.
+  const teardownError = await within(rejectionOf(handle.teardown), 5000, "wrapper teardown");
+  assert.ok(
+    teardownError instanceof CopilotTeardownTimeoutError,
+    `expected CopilotTeardownTimeoutError, got ${String(teardownError)}`,
+  );
+  assert.equal(server.connections(), 1);
+  server.close();
+  console.log("  ✓ R13 C3 caller abort during pending retry gate -> no retry, fails with attempt 1 error");
+}
+
+async function testWrapperHardCancelDuringPendingRetryGateBlocksRetry() {
+  // Round-13 C3: same pending-gate setup as the caller-abort test, but the
+  // WRAPPER's hardCancel fires while the gate waits on attempt 1's pending
+  // teardown. The gate wait must end early, NO retry is dispatched, the
+  // hardCancel fan-out must kill attempt 1's transport, and the wrapper
+  // teardown must REJECT as unconfirmed (the invocation was sent and the
+  // stop was never acked).
+  const server = await startMockServer({
+    reply: "end-of-request",
+    stop: "ignore",
+    transientResultFirstConnection: true,
+  });
+  let handle: CopilotTurnHandle | undefined;
+  const runner = streamCopilotTurnWithRetry({
+    profile: makeProfile(server.port),
+    endpointBase: mockBase(server.port),
+    prompt: "PROMPT",
+    tone: null,
+    signal: new AbortController().signal,
+    retryDelayMs: 50,
+    stopGraceMs: 2000,
+    callbacks: { onText: () => {} },
+    onTurnHandle: (h) => {
+      handle = h;
+    },
+  });
+  void runner.catch(() => {});
+  assert.ok(handle, "onTurnHandle did not fire");
+  await waitFor(() => server.stops() >= 1, 5000, "attempt 1 stop frame");
+  await new Promise((r) => setTimeout(r, 200)); // inside the gate
+  assert.equal(server.connections(), 1, "attempt 2 dispatched while the gate was pending");
+  const cancelledAt = Date.now();
+  handle.hardCancel!();
+  handle.hardCancel!(); // idempotent
+  const settledError = await within(rejectionOf(handle.settled), 2000, "wrapper settled");
+  assert.equal((settledError as Error).message, "__CANCELLED__");
+  assert.ok(
+    Date.now() - cancelledAt < 1500,
+    "the wrapper hardCancel did not end the retry-gate wait early",
+  );
+  assert.equal(server.connections(), 1, "a retry was dispatched despite the hardCancel");
+  // The fan-out terminated attempt 1's transport; its close is unconfirmed
+  // (invocation sent, no ack), so the wrapper teardown REJECTS.
+  const teardownError = await within(rejectionOf(handle.teardown), 5000, "wrapper teardown");
+  assert.ok(
+    teardownError instanceof CopilotUnconfirmedTeardownError,
+    `expected CopilotUnconfirmedTeardownError, got ${String(teardownError)}`,
+  );
+  await waitFor(() => server.serverCloses() >= 1, 2000, "attempt 1 socket terminated");
+  assert.equal(server.connections(), 1);
+  server.close();
+  console.log("  ✓ R13 C3 wrapper hardCancel during pending retry gate -> no retry, teardown rejects");
+}
+
 const tests: Array<[string, () => Promise<void>]> = [
   ["cancel -> stop-ack -> teardown resolves", testCancelStopAckResolvesTeardown],
   ["cancel -> no ack + open past grace -> teardown rejects", testCancelNoAckRejectsTeardown],
@@ -1510,6 +1865,12 @@ const tests: Array<[string, () => Promise<void>]> = [
   ["R12 C3 retry waits while pending, skips on rejection", testRetryWaitsForPendingTeardownThenSkipsOnRejection],
   ["R12 C3 retry waits for resolution before dispatch", testRetryWaitsForTeardownResolutionBeforeDispatch],
   ["R12 C5 confirmed ack then hardCancel decides once", testConfirmedAckThenHardCancelDecidesOnce],
+  ["R13 C1 non-Success stop result value rejects teardown", testStopAckRejectsOnNonSuccessResultValue],
+  ["R13 C2 onInvocationSent seam fires exactly at invocation", testInvocationSentSeamFiresExactlyAtInvocation],
+  ["R13 C2 retry gate fails closed without a handle", testRetryGateFailsClosedWhenInvocationSentWithoutHandle],
+  ["R13 C2 control: pre-transport failure still retries", testRetryGateStillRetriesWhenNothingWasSent],
+  ["R13 C3 caller abort during pending retry gate", testCallerAbortDuringPendingRetryGateBlocksRetry],
+  ["R13 C3 wrapper hardCancel during pending retry gate", testWrapperHardCancelDuringPendingRetryGateBlocksRetry],
 ];
 
 let failures = 0;

@@ -171,7 +171,12 @@ export interface StreamCallbacks {
  *     (a) a stop-ack frame correlated to THIS turn's stop invocation (the
  *         completion frame carrying the stop invocation's own id, with no
  *         `error` FIELD present - round-12 C1: presence, not truthiness,
- *         decides, so any error field, even a falsy one, rejects instead);
+ *         decides, so any error field, even a falsy one, rejects instead;
+ *         round-13 C1 wire evidence: two live captures of the real BizChat
+ *         stop-ack, one per cancel path, both arrived with NO `error` field
+ *         and `result.result.value` "Success", so presence-based rejection
+ *         cannot break a legitimate ack, and an explicit non-"Success"
+ *         result value rejects as well);
  *         a stale or foreign completion never resolves it;
  *     (b) a normal end-of-turn completion (the server's final completion
  *         frame: a completion or Close frame for the chat invocation, or its
@@ -330,7 +335,9 @@ export class CopilotTeardownTimeoutError extends CopilotClientError {
  * a hardCancel), a bare remote close with no final completion frame, and an
  * error-bearing stop completion (round-12 C1: ANY `error` field present on
  * the stop completion, even a falsy one - the server refused or failed the
- * stop, so the operation may still be running). This is the rejection
+ * stop, so the operation may still be running; round-13 C1 wire evidence:
+ * the real success ack carries no `error` field at all, and an explicit
+ * non-"Success" `result.result.value` rejects as well). This is the rejection
  * {@link CopilotTurnHandle.teardown} carries for those cases, and a consumer
  * must not release a quarantined conversation key on it. Distinct from
  * {@link CopilotTeardownTimeoutError}, which is the stop grace expiring with
@@ -743,6 +750,32 @@ export function createCopilotConversation(): CopilotConversation {
  * end-of-turn completion followed by the socket close, or when no chat
  * invocation ever left on the transport; any other close rejects it as
  * unconfirmed. See {@link CopilotTurnHandle} for the full contract.
+ *
+ * Round-13 C3, teardown liveness across every exit path (each settles
+ * `teardown` exactly once through the resolveTeardownOnce/rejectTeardownOnce
+ * guards, or is abortable via the handle's hardCancel):
+ *   - pre-socket returns (upload-phase throw, signal already aborted or
+ *     hardCancel requested after the uploads, WebSocket constructor throw):
+ *     both promises are settled inline, teardown RESOLVES (no transport ever
+ *     existed);
+ *   - the defensive catch around runTurn: rejects the runner and closes the
+ *     socket, whose once("close") decider settles teardown;
+ *   - every in-turn exit (frame-driven complete/reject/error/service-result/
+ *     disengaged, repetition guard, idle/turn/handshake timers, caller
+ *     signal, stopSignal, hardCancel) funnels through fail()/succeed(), which
+ *     settle the runner once (the `settled` guard) and route teardown to:
+ *     an immediate resolution when no invocation was sent, else the
+ *     correlated stop-ack (resolve), an error-bearing or non-Success stop
+ *     completion (reject), the stop-grace watchdog (reject + terminate), or
+ *     the socket close decider (resolve only on normalCompletion or no
+ *     invocation sent, else reject);
+ *   - the plain close path (cleanup with stopServer=false, e.g. after a
+ *     normal completion) has no explicit watchdog, but the ws transport
+ *     bounds it: its own closeTimeout (30 s default) terminates a socket
+ *     whose peer ignores the closing handshake and emits "close", so the
+ *     decider still settles teardown; a hardCancel terminates it earlier,
+ *     even mid-handshake (CLOSING state included).
+ * No exit can leave teardown pending indefinitely.
  */
 export async function streamCopilotTurn(options: {
   profile: CopilotProfile;
@@ -796,6 +829,16 @@ export async function streamCopilotTurn(options: {
    * returned promise.
    */
   onTurnHandle?: (handle: CopilotTurnHandle) => void;
+  /**
+   * Internal seam (round-13 C2): called synchronously at the exact point the
+   * chat invocation leaves on the transport, so a wrapper can know an
+   * upstream operation may exist INDEPENDENTLY of handle delivery. The retry
+   * gate uses it to fail closed on the old-core shape (an invocation sent
+   * with no handle delivered) instead of trusting that a missing handle
+   * means no transport work happened. Never throws into the turn: a throwing
+   * callback is logged and swallowed, like `onTurnHandle`.
+   */
+  onInvocationSent?: () => void;
   /**
    * Test seam: overrides the stop grace (STOP_GRACE_MS) so tests can expire
    * the watchdog in milliseconds instead of waiting out the real 2 s.
@@ -1447,18 +1490,44 @@ export async function streamCopilotTurn(options: {
         // frame must carry the stop invocation's own id, which is distinct
         // from the chat invocation's id, so a completion for the CHAT
         // invocation can never be mistaken for a stop-ack.
+        // Round-13 C1 (wire evidence): two live captures of the real BizChat
+        // stop-ack (one per cancel path, stopSignal and caller signal) both
+        // arrived as
+        //   {"type":3,"invocationId":"1","result":{"conversationId":"<uuid>",
+        //     "result":{"value":"Success","message":"Stop requested. StopReason:
+        //     ClientRequested","serviceVersion":"1.0.03640.75410"}}}
+        // with NO "error" field at all, so presence-based rejection cannot
+        // break a legitimate ack. The captured success value "Success" is
+        // also the evidence-backed discriminator for a failure ack that
+        // arrives WITHOUT an error field: an explicit non-"Success" result
+        // value rejects teardown too (the same convention handleFrame
+        // already applies to the chat result channel).
         if (settled) {
           if (stopSent && frame.type === 3) {
             if (
               frame.invocationId === STOP_INVOCATION_ID &&
               frame.invocationId !== invocationId
             ) {
+              const stopResultValue = stopCompletionResultValue(frame);
               if ("error" in frame) {
                 rejectTeardownOnce(
                   new CopilotUnconfirmedTeardownError(
                     `the stop invocation completed with an error field present: ${describeErrorField(frame.error)}`,
                   ),
                   "error-bearing stop completion",
+                );
+              } else if (
+                typeof stopResultValue === "string" &&
+                stopResultValue !== "Success"
+              ) {
+                // The captured success ack reports result.result.value
+                // "Success"; an explicit different value is affirmative
+                // evidence the stop did not succeed, so fail closed.
+                rejectTeardownOnce(
+                  new CopilotUnconfirmedTeardownError(
+                    `the stop invocation completed with result value ${describeErrorField(stopResultValue)} instead of "Success"`,
+                  ),
+                  "non-success stop completion",
                 );
               } else {
                 // The server's completion for our stop invocation is its
@@ -1494,6 +1563,16 @@ export async function streamCopilotTurn(options: {
           // Round-11 C1: from this point on an upstream operation may exist,
           // so a bare socket close can no longer confirm teardown.
           invocationSent = true;
+          // Round-13 C2: the seam fires here, at the exact point the
+          // invocation leaves, before sendInvocation can throw.
+          try {
+            options.onInvocationSent?.();
+          } catch (error) {
+            debug(
+              "ws",
+              `onInvocationSent callback threw: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
           sendInvocation(
             send,
             profile,
@@ -1706,7 +1785,8 @@ function describeFrame(frame: Record<string, unknown>): string {
 }
 
 /**
- * Render a completion frame's `error` field value for a diagnostic message.
+ * Render a completion frame's `error` field value (or a stop completion's
+ * result value) for a diagnostic message.
  * Round-12 C1: the stop-ack predicate rejects on the field's PRESENCE, so
  * even a falsy value (null, "", 0, {}) must read clearly in the reason.
  */
@@ -1718,6 +1798,20 @@ function describeErrorField(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+/**
+ * The result value a stop completion carries, at the path the real wire ack
+ * uses (round-13 C1 capture): `frame.result.result.value`. Undefined when
+ * the frame carries no result object, so its absence never decides the
+ * predicate on its own.
+ */
+function stopCompletionResultValue(frame: Record<string, unknown>): unknown {
+  const result = frame.result;
+  if (!result || typeof result !== "object") return undefined;
+  const inner = (result as Record<string, unknown>).result;
+  if (!inner || typeof inner !== "object") return undefined;
+  return (inner as Record<string, unknown>).value;
 }
 
 function handleFrame(
@@ -2156,11 +2250,30 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * the retry), so the wrapper fails closed instead of risking it. A wrapper
  * hardCancel or the caller's abort during the wait ends it early and no
  * retry is dispatched.
+ *
+ * Round-13 C2, the no-handle path: when an attempt fails without delivering
+ * a handle, the wrapper does not assume the failure was pre-transport. The
+ * onInvocationSent seam records whether a chat invocation actually left; if
+ * one did, the retry is SKIPPED (fail closed) and the wrapper's teardown
+ * REJECTS as unconfirmed, because no teardown promise exists to prove the
+ * upstream operation dead. Only when no invocation ever left does the
+ * no-handle path retry after the backoff.
  */
 export async function streamCopilotTurnWithRetry(
-  options: Parameters<typeof streamCopilotTurn>[0] & { retryDelayMs?: number },
+  options: Parameters<typeof streamCopilotTurn>[0] & {
+    retryDelayMs?: number;
+    /**
+     * Test seam (round-13 C2): replaces the per-attempt runner, so a test
+     * can simulate the old-core shape the retry gate must fail closed on -
+     * an attempt that sent an invocation but delivered no handle. Production
+     * never sets it.
+     */
+    attemptRunner?: typeof streamCopilotTurn;
+  },
 ): Promise<void> {
   const conversation = options.conversation ?? createCopilotConversation();
+  // Round-13 C2: the per-attempt runner, injectable for the gate tests.
+  const runAttempt = options.attemptRunner ?? streamCopilotTurn;
   let emittedAny = false;
   const log = options.log ?? (() => {});
   const callbacks: StreamCallbacks = {
@@ -2230,10 +2343,26 @@ export async function streamCopilotTurnWithRetry(
   // Round-12 C3: the teardown promises are also kept per attempt, so the
   // retry gate can wait on the previous attempt's teardown outcome.
   const attemptTeardowns: Promise<void>[] = [];
+  // Round-13 C2: whether any attempt let a chat invocation leave on its
+  // transport, tracked through the onInvocationSent seam INDEPENDENTLY of
+  // handle delivery, so the no-handle retry path can fail closed instead of
+  // assuming a missing handle means no transport work happened.
+  let invocationSentSeen = false;
   const attemptOptions = {
     ...options,
     conversation,
     callbacks,
+    onInvocationSent: () => {
+      invocationSentSeen = true;
+      try {
+        options.onInvocationSent?.();
+      } catch (error) {
+        debug(
+          "ws",
+          `onInvocationSent callback threw: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    },
     onTurnHandle: (handle: CopilotTurnHandle) => {
       attemptsOpen++;
       attemptTeardowns.push(handle.teardown);
@@ -2262,7 +2391,7 @@ export async function streamCopilotTurnWithRetry(
 
   const run = async (): Promise<void> => {
     try {
-      await streamCopilotTurn(attemptOptions);
+      await runAttempt(attemptOptions);
     } catch (error) {
       // Round-11 C3: a wrapper hardCancel blocks the retry outright.
       if (
@@ -2322,14 +2451,41 @@ export async function streamCopilotTurnWithRetry(
           );
           throw error;
         }
+      } else if (invocationSentSeen) {
+        // Round-13 C2, the old-core shape: a chat invocation LEFT on a
+        // transport but no handle was delivered, so no teardown promise
+        // exists to gate the retry on. Fail closed twice over: no attempt
+        // N+1 is dispatched into a possibly-still-running upstream turn,
+        // and the wrapper's own teardown must not RESOLVE (a consumer
+        // releases a quarantined conversation key only on resolution, and
+        // here the upstream operation's death is unconfirmed).
+        if (!wrapperTeardownDecided) {
+          wrapperTeardownDecided = true;
+          rejectTeardown(
+            new CopilotUnconfirmedTeardownError(
+              "a chat invocation was sent but no turn handle was delivered; upstream teardown unconfirmed",
+            ),
+          );
+        }
+        teardownFailed = true;
+        debug(
+          "ws",
+          "retry skipped: an invocation was sent but no turn handle was delivered (no teardown to gate on)",
+        );
+        throw error;
       } else {
-        // No handle was delivered, so the failure happened before any
-        // transport work: nothing upstream exists and the retry is safe.
+        // No handle was delivered and no invocation ever left, so the
+        // failure happened before any transport work: nothing upstream exists
+        // and the retry is safe. (Round-13 C2: this branch is reachable only
+        // when the onInvocationSent seam never fired; in current core
+        // onTurnHandle fires synchronously before any transport work, so a
+        // missing handle already implies this - the seam makes the
+        // implication enforced rather than assumed.)
         await delay(options.retryDelayMs ?? 1200, backoffController.signal);
         if (wrapperHardCancelRequested) throw new CopilotClientError("__CANCELLED__");
         if (options.signal.aborted) throw error;
       }
-      await streamCopilotTurn(attemptOptions);
+      await runAttempt(attemptOptions);
     }
   };
 
