@@ -166,11 +166,13 @@ export interface StreamCallbacks {
  *
  * - `settled`: the runner promise. Fulfills when the turn completes, rejects
  *   when it fails or is cancelled.
- * - `teardown`: the REAL teardown signal (round-11 contract). RESOLVES only
- *   on one of:
+ * - `teardown`: the REAL teardown signal (round-11 contract, round-12
+ *   predicate). RESOLVES only on one of:
  *     (a) a stop-ack frame correlated to THIS turn's stop invocation (the
  *         completion frame carrying the stop invocation's own id, with no
- *         error); a stale or foreign completion never resolves it;
+ *         `error` FIELD present - round-12 C1: presence, not truthiness,
+ *         decides, so any error field, even a falsy one, rejects instead);
+ *         a stale or foreign completion never resolves it;
  *     (b) a normal end-of-turn completion (the server's final completion
  *         frame: a completion or Close frame for the chat invocation, or its
  *         EndOfRequest marker) FOLLOWED BY the socket close;
@@ -326,8 +328,9 @@ export class CopilotTeardownTimeoutError extends CopilotClientError {
  * normal end-of-turn completion followed by the socket close: a local
  * close/terminate without a correlated ack (including the close that follows
  * a hardCancel), a bare remote close with no final completion frame, and an
- * error-bearing stop completion (the server refused or failed the stop, so
- * the operation may still be running). This is the rejection
+ * error-bearing stop completion (round-12 C1: ANY `error` field present on
+ * the stop completion, even a falsy one - the server refused or failed the
+ * stop, so the operation may still be running). This is the rejection
  * {@link CopilotTurnHandle.teardown} carries for those cases, and a consumer
  * must not release a quarantined conversation key on it. Distinct from
  * {@link CopilotTeardownTimeoutError}, which is the stop grace expiring with
@@ -819,7 +822,10 @@ export async function streamCopilotTurn(options: {
   const base =
     options.endpointBase ?? testEndpointBase ?? `${DEFAULT_ENDPOINT_HOST}${DEFAULT_ENDPOINT_PATH}`;
   const url = buildEndpoint(profile, conversationId, sessionKey, requestId, base, mode, scenario);
-  const invocationId = "0";
+  // The chat invocation's id. Distinct from STOP_INVOCATION_ID ("1") so a
+  // completion for one can never be mistaken for the other (round-12 C2);
+  // declared as string so the correlation guards compare as strings.
+  const invocationId: string = "0";
   const invocationType = profile.invocationType || 4;
 
   log(t("log.newTurn"));
@@ -1434,14 +1440,23 @@ export async function streamCopilotTurn(options: {
         // not confirm teardown. Round-11 C2: an error-bearing completion of
         // our stop invocation is not an ack either - the stop was refused or
         // failed, so the upstream operation may still be running and
-        // teardown REJECTS as unconfirmed.
+        // teardown REJECTS as unconfirmed. Round-12 C1: the error check is
+        // FIELD PRESENCE ("error" in frame), not truthiness - a completion
+        // carrying ANY error field, even a falsy one (null, "", 0, {}),
+        // rejects teardown. Round-12 C2: the correlation is exact - the
+        // frame must carry the stop invocation's own id, which is distinct
+        // from the chat invocation's id, so a completion for the CHAT
+        // invocation can never be mistaken for a stop-ack.
         if (settled) {
           if (stopSent && frame.type === 3) {
-            if (frame.invocationId === STOP_INVOCATION_ID) {
-              if (frame.error) {
+            if (
+              frame.invocationId === STOP_INVOCATION_ID &&
+              frame.invocationId !== invocationId
+            ) {
+              if ("error" in frame) {
                 rejectTeardownOnce(
                   new CopilotUnconfirmedTeardownError(
-                    `the stop invocation completed with an error: ${String(frame.error)}`,
+                    `the stop invocation completed with an error field present: ${describeErrorField(frame.error)}`,
                   ),
                   "error-bearing stop completion",
                 );
@@ -1688,6 +1703,21 @@ function describeFrame(frame: Record<string, unknown>): string {
     if (result && typeof result.value === "string") parts.push(`result=${result.value}`);
   }
   return parts.join(" ");
+}
+
+/**
+ * Render a completion frame's `error` field value for a diagnostic message.
+ * Round-12 C1: the stop-ack predicate rejects on the field's PRESENCE, so
+ * even a falsy value (null, "", 0, {}) must read clearly in the reason.
+ */
+function describeErrorField(value: unknown): string {
+  if (typeof value === "string") return value === "" ? "(empty string)" : value;
+  if (value === undefined) return "(undefined)";
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
 }
 
 function handleFrame(
@@ -2110,12 +2140,22 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
  * wrapper: `settled` is the wrapper's own outcome, and `teardown` resolves
  * only when EVERY attempt's teardown resolved under the round-11 contract
  * (a correlated stop-ack, a normal completion followed by close, or no
- * invocation ever sent; a retried attempt's socket can still be inside its
- * stop grace when the next attempt starts) and rejects as soon as any
- * attempt's teardown rejects. `hardCancel` force-cancels every attempt's
- * transport, ends the retry backoff wait early, and blocks any further
- * attempt from being dispatched, including a retry that would start after
- * the call.
+ * invocation ever sent) and rejects as soon as any attempt's teardown
+ * rejects. `hardCancel` force-cancels every attempt's transport, ends the
+ * retry backoff wait early, and blocks any further attempt from being
+ * dispatched, including a retry that would start after the call.
+ *
+ * Round-12 C3, the retry gating contract: attempt N+1 is dispatched only
+ * after attempt N's teardown has RESOLVED (and the backoff has elapsed).
+ * While attempt N's teardown is still PENDING the wrapper waits - it never
+ * dispatches the next attempt into an unconfirmed transport. If attempt N's
+ * teardown REJECTS (the upstream operation is unconfirmed dead), the retry
+ * is SKIPPED and the wrapper fails with attempt N's own error: upstream
+ * idempotency of a repeated chat invocation on the same conversation is not
+ * proven (a still-running upstream turn could interleave with or duplicate
+ * the retry), so the wrapper fails closed instead of risking it. A wrapper
+ * hardCancel or the caller's abort during the wait ends it early and no
+ * retry is dispatched.
  */
 export async function streamCopilotTurnWithRetry(
   options: Parameters<typeof streamCopilotTurn>[0] & { retryDelayMs?: number },
@@ -2187,12 +2227,16 @@ export async function streamCopilotTurnWithRetry(
     );
   }
   // Each attempt reports its own teardown here instead of to the consumer.
+  // Round-12 C3: the teardown promises are also kept per attempt, so the
+  // retry gate can wait on the previous attempt's teardown outcome.
+  const attemptTeardowns: Promise<void>[] = [];
   const attemptOptions = {
     ...options,
     conversation,
     callbacks,
     onTurnHandle: (handle: CopilotTurnHandle) => {
       attemptsOpen++;
+      attemptTeardowns.push(handle.teardown);
       if (handle.hardCancel) {
         attemptHardCancels.push(handle.hardCancel);
         if (wrapperHardCancelRequested) handle.hardCancel();
@@ -2234,12 +2278,57 @@ export async function streamCopilotTurnWithRetry(
         `retrying the turn once in ${options.retryDelayMs ?? 1200} ms (nothing had been shown yet)`,
         error,
       );
-      // The backoff wait ends early on a wrapper hardCancel (or the caller's
-      // abort), and the flag is checked again before the retry is dispatched:
-      // no further attempt after a wrapper hardCancel.
-      await delay(options.retryDelayMs ?? 1200, backoffController.signal);
-      if (wrapperHardCancelRequested) throw new CopilotClientError("__CANCELLED__");
-      if (options.signal.aborted) throw error;
+      // Round-12 C3: gate the retry on attempt 1's teardown. The next
+      // attempt is dispatched only once attempt 1's teardown has RESOLVED
+      // and the backoff has elapsed; while the teardown is pending the
+      // wrapper waits, and if it REJECTS the retry is skipped (fail closed:
+      // upstream idempotency of a repeated invocation is not proven). A
+      // wrapper hardCancel or the caller's abort ends the wait early.
+      const firstTeardown = attemptTeardowns[0];
+      if (firstTeardown) {
+        let firstOutcome: "resolved" | "rejected" | undefined;
+        const outcomeSeen = firstTeardown.then(
+          () => {
+            firstOutcome = "resolved";
+          },
+          () => {
+            firstOutcome = "rejected";
+          },
+        );
+        // The wait ends when both the backoff and the teardown outcome are
+        // in, or early when the backoff signal aborts (wrapper hardCancel or
+        // the caller's abort).
+        await Promise.race([
+          Promise.all([
+            delay(options.retryDelayMs ?? 1200, backoffController.signal),
+            outcomeSeen,
+          ]),
+          new Promise<void>((resolve) => {
+            const backoffSignal = backoffController.signal;
+            if (backoffSignal.aborted) resolve();
+            else backoffSignal.addEventListener("abort", () => resolve(), { once: true });
+          }),
+        ]);
+        if (wrapperHardCancelRequested) throw new CopilotClientError("__CANCELLED__");
+        if (options.signal.aborted) throw error;
+        if (firstOutcome !== "resolved") {
+          // The teardown rejected (or the wait was cut short without a
+          // confirmed resolution): skip the retry, fail with attempt 1's own
+          // error. The wrapper's teardown promise already carries the
+          // teardown rejection for the consumer.
+          debug(
+            "ws",
+            `retry skipped: attempt 1 teardown ${firstOutcome ?? "unconfirmed"} (upstream teardown not confirmed dead)`,
+          );
+          throw error;
+        }
+      } else {
+        // No handle was delivered, so the failure happened before any
+        // transport work: nothing upstream exists and the retry is safe.
+        await delay(options.retryDelayMs ?? 1200, backoffController.signal);
+        if (wrapperHardCancelRequested) throw new CopilotClientError("__CANCELLED__");
+        if (options.signal.aborted) throw error;
+      }
       await streamCopilotTurn(attemptOptions);
     }
   };
