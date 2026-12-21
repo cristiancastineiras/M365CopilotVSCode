@@ -176,13 +176,38 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
         res.setHeader("Vary", "Origin");
         if (originAllowed) {
           res.setHeader("Access-Control-Allow-Origin", origin);
-          res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+          res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
           res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         }
       }
 
       if (req.method === "OPTIONS") {
         respond(res, originAllowed || !origin ? 200 : 403);
+        return;
+      }
+
+      // Pull side of the token contract: a local backend (m365-copilot-server)
+      // with no stored profile GETs /token to fetch the profile stored here
+      // instead of waiting for a push. Same origin policy as the POST below: a
+      // cross-origin request from a non-allowed origin gets 403 (and no CORS
+      // headers, so the browser blocks the response before it can be read).
+      // Local processes send no Origin header and are the intended clients.
+      if (req.method === "GET" && req.url === TOKEN_ENDPOINT_PATH) {
+        if (typeof origin === "string" && origin && !originAllowed) {
+          respond(res, 403, { success: false, error: "Origin not allowed" });
+          return;
+        }
+        try {
+          const profile = await this.store.get();
+          if (!profile) {
+            respond(res, 404, { success: false, error: "No profile stored" });
+            return;
+          }
+          debug(traces.get(res)?.scope ?? "http", "serving the stored profile over GET /token");
+          respond(res, 200, profile);
+        } catch (error) {
+          respond(res, 500, { success: false, error: String(error) });
+        }
         return;
       }
 

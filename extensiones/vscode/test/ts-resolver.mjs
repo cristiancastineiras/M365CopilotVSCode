@@ -11,6 +11,10 @@
 const CANDIDATES = [".ts", ".js", ".mjs", "/index.ts", "/index.js"];
 
 export async function resolve(specifier, context, nextResolve) {
+  // Tests run without a VS Code host: alias the `vscode` module to a stub.
+  if (specifier === "vscode") {
+    return { url: new URL("./vscode-stub.mts", import.meta.url).href, shortCircuit: true };
+  }
   try {
     return await nextResolve(specifier, context);
   } catch (error) {
