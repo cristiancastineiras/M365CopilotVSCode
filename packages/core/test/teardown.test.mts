@@ -236,6 +236,7 @@ function startMockServer(options: {
   transientErrorFirstConnection?: boolean;
   transientResultFirstConnection?: boolean;
   errorCompletion?: boolean;
+  internalErrorEnd?: "matching" | "foreign" | "missing" | "error";
   hangUploads?: boolean;
   stopErrorValue?: unknown;
   stopAckDelayMs?: number;
@@ -386,6 +387,19 @@ function startMockServer(options: {
             !transientResultThisOne
           ) {
             setTimeout(() => {
+              if (options.internalErrorEnd) {
+                socket.send(JSON.stringify({
+                  type: 2, invocationId: frame.invocationId,
+                  item: { result: { value: "InternalError", message: "try again" } },
+                }) + RS);
+                if (options.internalErrorEnd === "missing") socket.close();
+                else setTimeout(() => socket.send(JSON.stringify({
+                  type: 3,
+                  invocationId: options.internalErrorEnd === "foreign" ? "999" : frame.invocationId,
+                  ...(options.internalErrorEnd === "error" ? { error: "failed" } : {}),
+                }) + RS), 15);
+                return;
+              }
               socket.send(botUpdate([{ author: "bot", text: "Hola" }]));
               if (options.errorCompletion) {
                 // The chat invocation completes WITH an error after the
@@ -1840,7 +1854,34 @@ async function testWrapperHardCancelDuringPendingRetryGateBlocksRetry() {
   console.log("  ✓ R13 C3 wrapper hardCancel during pending retry gate -> no retry, teardown rejects");
 }
 
+async function testInternalErrorCompletion() {
+  for (const end of ["matching", "foreign", "missing", "error"] as const) {
+    let sent = 0;
+    const server = await startMockServer({
+      reply: "partial", stop: "ack", internalErrorEnd: end,
+      onChatInvocation: () => { sent++; },
+    });
+    try {
+      let handle: CopilotTurnHandle | undefined;
+      const turn = streamCopilotTurnWithRetry({
+        profile: makeProfile(server.port), endpointBase: mockBase(server.port),
+        prompt: "test", tone: null, signal: new AbortController().signal, retryDelayMs: 5,
+        callbacks: { onText: () => assert.fail("must not emit an answer") },
+        onTurnHandle: h => { handle = h; },
+      });
+      assert.ok(handle);
+      const closed = handle.teardown.then(() => true, () => false);
+      await assert.rejects(within(turn, 4000, "internal error"), /InternalError/);
+      assert.equal(await within(closed, 4000, "close"), end === "matching", end);
+      assert.equal(sent, 1);
+    } finally {
+      await server.close();
+    }
+  }
+}
+
 const tests: Array<[string, () => Promise<void>]> = [
+  ["InternalError requires exact completion and never retries", testInternalErrorCompletion],
   ["cancel -> stop-ack -> teardown resolves", testCancelStopAckResolvesTeardown],
   ["cancel -> no ack + open past grace -> teardown rejects", testCancelNoAckRejectsTeardown],
   ["normal completion -> teardown resolves", testNormalCompletionResolvesTeardown],

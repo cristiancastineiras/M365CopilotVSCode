@@ -313,6 +313,9 @@ export type TurnMode = "tools" | "web";
 
 export class CopilotClientError extends Error {}
 
+// The service accepted the invocation. A completed transport does not make replay safe.
+class CopilotInternalResultError extends CopilotClientError {}
+
 /**
  * The stop grace (STOP_GRACE_MS) expired with the transport still open: the
  * upstream operation is NOT confirmed dead. This is the rejection
@@ -767,8 +770,8 @@ export function createCopilotConversation(): CopilotConversation {
  *     an immediate resolution when no invocation was sent, else the
  *     correlated stop-ack (resolve), an error-bearing or non-Success stop
  *     completion (reject), the stop-grace watchdog (reject + terminate), or
- *     the socket close decider (resolve only on normalCompletion or no
- *     invocation sent, else reject);
+ *     the socket close decider (normal end, confirmed InternalError end,
+ *     or no invocation sent; otherwise reject);
  *   - the plain close path (cleanup with stopServer=false, e.g. after a
  *     normal completion) has no explicit watchdog, but the ws transport
  *     bounds it: its own closeTimeout (30 s default) terminates a socket
@@ -944,10 +947,12 @@ export async function streamCopilotTurn(options: {
   // when the server's final completion frame ended the turn normally (see
   // the onComplete handler below); `invocationSent` when the chat invocation
   // left on this transport. A socket close resolves teardown only when
-  // normalCompletion holds (normal completion followed by close) or when no
+  // a normal end or a correlated end after InternalError was observed, or no
   // invocation was ever sent (no upstream operation exists to confirm); any
   // other close rejects it as unconfirmed.
   let normalCompletion = false;
+  let awaitingErrorEnd = false;
+  let confirmedErrorEnd = false;
   let invocationSent = false;
   // Round-11 C3: hardCancel must be effective DURING the upload phase, not
   // only after it, so the uploads wait on a phase signal that aborts on
@@ -1072,7 +1077,9 @@ export async function streamCopilotTurn(options: {
   // watchdog rejection, error stop-completion) this is a no-op: the earlier
   // decision is authoritative.
   ws.once("close", () => {
-    if (normalCompletion) {
+    if (confirmedErrorEnd) {
+      resolveTeardownOnce("failed invocation completed and socket closed");
+    } else if (normalCompletion) {
       resolveTeardownOnce("normal completion followed by socket close");
     } else if (!invocationSent) {
       resolveTeardownOnce("socket closed before any chat invocation was sent");
@@ -1154,6 +1161,12 @@ export async function streamCopilotTurn(options: {
       // close. hardCancelTransport terminates it.
       if (hardCancelRequested) return;
       try {
+        if (awaitingErrorEnd) {
+          // Keep reading for the correlated completion. A timeout can only
+          // terminate the socket, never certify an upstream teardown.
+          stopTimer = setTimeout(() => ws.terminate(), 1000);
+          return;
+        }
         if (stopServer && handshakeDone && !serverEnded && ws.readyState === WebSocket.OPEN) {
           stopSent = true;
           send(STOP_FRAME, "stop");
@@ -1503,6 +1516,11 @@ export async function streamCopilotTurn(options: {
         // value rejects teardown too (the same convention handleFrame
         // already applies to the chat result channel).
         if (settled) {
+          if (awaitingErrorEnd && frame.type === 3 && frame.invocationId === invocationId) {
+            awaitingErrorEnd = false;
+            confirmedErrorEnd = !("error" in frame) && !("result" in frame);
+            ws.close();
+          }
           if (stopSent && frame.type === 3) {
             if (
               frame.invocationId === STOP_INVOCATION_ID &&
@@ -1649,6 +1667,12 @@ export async function streamCopilotTurn(options: {
             if (known) {
               debug(scope, `the service did not run the turn: ${known.constructor.name}`, result);
               fail(known);
+              return;
+            }
+            if (result.value === "InternalError" && frame.type === 2 &&
+                frame.invocationId === invocationId && invocationSent && !stopSent) {
+              awaitingErrorEnd = true;
+              fail(new CopilotInternalResultError("Copilot returned InternalError for this turn"));
               return;
             }
             const reply = `${result.value}${result.message ? `: ${result.message}` : ""}`;
@@ -2197,6 +2221,7 @@ function defaultInvocationArgs(): Record<string, unknown> {
  * yet, so a wasted retry costs latency, never a wrong/duplicate answer.
  */
 export function isRetryableClientError(error: unknown): boolean {
+  if (error instanceof CopilotInternalResultError) return false;
   if (error instanceof CopilotAuthError) return false; // same bad token would fail again
   if (error instanceof CopilotModelUnavailableError) return false; // same tone would fail again
   if (isAccountLevelError(error)) return false; // throttled, out of quota, no licence, filtered: the same again
