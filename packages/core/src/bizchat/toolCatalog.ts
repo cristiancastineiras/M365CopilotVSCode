@@ -138,6 +138,8 @@ export interface ToolParameter {
   readonly required: boolean;
   readonly description: string;
   readonly enumValues: readonly string[];
+  /** Bounded valid-JSON example for a structured argument. */
+  readonly structuredExample?: string;
 }
 
 export interface CatalogEntry {
@@ -496,7 +498,7 @@ function rankWithinCapability(entry: CatalogEntry): number {
 function entryWeight(entry: CatalogEntry): number {
   const params = entry.parameters.reduce(
     (total, parameter) =>
-      total + parameter.name.length + parameter.type.length + parameter.description.length + 8,
+      total + parameter.name.length + parameter.type.length + parameter.description.length + (parameter.structuredExample?.length ?? 0) + 8,
     0,
   );
   return entry.name.length * 2 + entry.description.length + params + 48;
@@ -519,15 +521,49 @@ function parametersOf(schema: object | undefined): ToolParameter[] {
   for (const [name, raw] of Object.entries(properties)) {
     if (out.length >= MAX_PARAMS) break;
     const property = asRecord(raw) ?? {};
+    const example = structuredExample(property);
     out.push({
       name,
       type: schemaTypeName(property),
       required: required.has(name),
       description: shortText(stringOf(property.description), MAX_PARAM_DESC_CHARS),
       enumValues: enumValuesOf(property),
+      ...(example ? { structuredExample: example } : {}),
     });
   }
   return out;
+}
+
+/** Preserve bounded nested shape rather than flattening arrays of objects to a label.
+ * This is only a valid JSON template, not a value, authorization or validator. */
+function structuredExample(property: Record<string, unknown>): string | undefined {
+  const type = schemaTypeName(property);
+  if (!(type.startsWith("array") || type === "object")) return undefined;
+  const example = JSON.stringify(exampleValue(property, 0));
+  return example && example.length <= 400 ? example : undefined;
+}
+
+function exampleValue(schema: Record<string, unknown>, depth: number): unknown {
+  const type = schemaTypeName(schema);
+  if (depth >= 4) return type.startsWith("array") ? [] : type === "object" ? {} : "<value>";
+  if (type.startsWith("array")) {
+    const items = asRecord(schema.items);
+    return items ? [exampleValue(items, depth + 1)] : [];
+  }
+  if (type === "object") {
+    const properties = asRecord(schema.properties) ?? {};
+    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+    const fields = Object.entries(properties)
+      .sort(([a], [b]) => Number(required.has(b)) - Number(required.has(a)))
+      .slice(0, 8);
+    return Object.fromEntries(fields.map(([key, value]) => [
+      key, exampleValue(asRecord(value) ?? {}, depth + 1),
+    ]));
+  }
+  if (type === "boolean") return false;
+  if (type === "integer" || type === "number") return 0;
+  if (type === "null") return null;
+  return "<value>";
 }
 
 function schemaTypeName(property: Record<string, unknown>, depth = 0): string {

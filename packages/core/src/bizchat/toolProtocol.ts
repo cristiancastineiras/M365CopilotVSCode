@@ -124,6 +124,7 @@ export function buildToolProtocolInstructions(catalog: ToolCatalog): string {
 
   const rules = [
     t("protocol.rule.oneCall"),
+    ...(catalog.entries.some(entry => entry.parameters.some(p => p.structuredExample)) ? [t("protocol.rule.structuredJson")] : []),
     ...(hasNative && hasOurs ? [t("protocol.rule.paths")] : []),
     ...(hasNative && !hasOurs ? [t("protocol.rule.absolutePaths")] : []),
     ...(catalog.hasEditTools ? [t("protocol.rule.readFirst"), t("protocol.rule.longFence")] : []),

@@ -116,6 +116,9 @@ import http from "node:http";
 import { WebSocketServer } from "ws";
 import assert from "node:assert/strict";
 import {
+  buildToolCatalog,
+  buildToolProtocolInstructions,
+  ToolCallDecoder,
   streamCopilotTurn,
   streamCopilotTurnWithRetry,
   CopilotClientError,
@@ -1929,7 +1932,37 @@ async function testDisengagedCompletion() {
     }
   }
 }
+async function testStructuredToolCatalog() {
+  const offered = [{
+    name: "tool_call",
+    description: "Invoke one local tool.",
+    inputSchema: {
+      type: "object", required: ["calls"],
+      properties: {
+        calls: { type: "array", description: "One or more independent invocations", items: {
+          type: "object", required: ["name", "arguments"],
+          properties: { name: { type: "string" }, arguments: { type: "object" } },
+        } },
+      },
+    },
+  }];
+  const catalog = buildToolCatalog(offered);
+  const instructions = buildToolProtocolInstructions(catalog);
+  assert.match(instructions, /calls:.*"name".*"arguments"/,
+    "complex template must include actual nested fields");
+  const expected = [{ name: "legal_health", arguments: {} }];
+  const json = JSON.stringify(expected);
+  for (const raw of ["calls: " + json, "calls: '" + json + "'", "calls: " + JSON.stringify(json)]) {
+    let decoded: Record<string, unknown> | undefined;
+    const decoder = new ToolCallDecoder(catalog.callable, () => {},
+      call => { decoded = call.input; }, catalog.fenced);
+    decoder.push("\x60\x60\x60tool_call\n" + raw + "\n\x60\x60\x60\n");
+    decoder.finish();
+    assert.deepEqual(decoded, { calls: expected }, raw);
+  }
+}
 const tests: Array<[string, () => Promise<void>]> = [
+  ["Nested tool schemas and quoted JSON array arguments", testStructuredToolCatalog],
   ["Disengaged requires exact empty completion, preserves error, and never retries", testDisengagedCompletion],
   ["InternalError requires exact completion and never retries", testInternalErrorCompletion],
   ["cancel -> stop-ack -> teardown resolves", testCancelStopAckResolvesTeardown],
