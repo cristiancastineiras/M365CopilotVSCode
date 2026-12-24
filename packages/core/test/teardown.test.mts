@@ -237,6 +237,7 @@ function startMockServer(options: {
   transientResultFirstConnection?: boolean;
   errorCompletion?: boolean;
   internalErrorEnd?: "matching" | "foreign" | "missing" | "error";
+  disengagedEnd?: "matching" | "foreign" | "missing" | "error" | "result" | "noid" | "foreign-marker";
   hangUploads?: boolean;
   stopErrorValue?: unknown;
   stopAckDelayMs?: number;
@@ -387,6 +388,25 @@ function startMockServer(options: {
             !transientResultThisOne
           ) {
             setTimeout(() => {
+              // The actual M365 wire trace: correlated StreamItem containing
+              // bot Disengaged, followed by an empty completion for that chat.
+              if (options.disengagedEnd) {
+                socket.send(JSON.stringify({
+                  type: 2,
+                  invocationId: options.disengagedEnd === "foreign-marker" ? "999" : frame.invocationId,
+                  item: { messages: [{ author: "bot", messageType: "Disengaged" }] },
+                }) + RS);
+                if (options.disengagedEnd === "missing") socket.close();
+                else setTimeout(() => socket.send(JSON.stringify({
+                  type: 3,
+                  ...(options.disengagedEnd === "noid" ? {} : {
+                    invocationId: options.disengagedEnd === "foreign" ? "999" : frame.invocationId,
+                  }),
+                  ...(options.disengagedEnd === "error" ? { error: null } : {}),
+                  ...(options.disengagedEnd === "result" ? { result: {} } : {}),
+                }) + RS), 15);
+                return;
+              }
               if (options.internalErrorEnd) {
                 socket.send(JSON.stringify({
                   type: 2, invocationId: frame.invocationId,
@@ -1880,7 +1900,37 @@ async function testInternalErrorCompletion() {
   }
 }
 
+async function testDisengagedCompletion() {
+  for (const end of ["matching", "foreign", "missing", "error", "result", "noid", "foreign-marker"] as const) {
+    let sent = 0;
+    const server = await startMockServer({
+      reply: "partial", stop: "ack", disengagedEnd: end,
+      onChatInvocation: () => { sent++; },
+    });
+    try {
+      let handle: CopilotTurnHandle | undefined;
+      const turn = streamCopilotTurnWithRetry({
+        profile: makeProfile(server.port), endpointBase: mockBase(server.port),
+        prompt: "synthetic disengagement test", tone: null,
+        signal: new AbortController().signal, retryDelayMs: 5,
+        callbacks: { onText: () => assert.fail("declined turn must not emit an answer") },
+        onTurnHandle: h => { handle = h; },
+      });
+      assert.ok(handle);
+      const closed = handle.teardown.then(() => true, () => false);
+      // The runner must preserve the real refusal; teardown is independent.
+      await assert.rejects(within(turn, 4000, "disengaged"), (e: unknown) =>
+        e instanceof Error && e.constructor.name === "CopilotDisengagedError");
+      assert.equal(await within(closed, 4000, "disengaged teardown"), end === "matching", end);
+      assert.equal(sent, 1, "never retry a disengaged invocation");
+      assert.equal(server.stops(), 0, "service has already declined the turn; no stop sent");
+    } finally {
+      await server.close();
+    }
+  }
+}
 const tests: Array<[string, () => Promise<void>]> = [
+  ["Disengaged requires exact empty completion, preserves error, and never retries", testDisengagedCompletion],
   ["InternalError requires exact completion and never retries", testInternalErrorCompletion],
   ["cancel -> stop-ack -> teardown resolves", testCancelStopAckResolvesTeardown],
   ["cancel -> no ack + open past grace -> teardown rejects", testCancelNoAckRejectsTeardown],

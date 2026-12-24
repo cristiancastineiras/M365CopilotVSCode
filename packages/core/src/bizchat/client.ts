@@ -1679,7 +1679,14 @@ export async function streamCopilotTurn(options: {
             rejected(new CopilotClientError(t("client.error.rejected") + serverSaid(reply)), reply);
           },
           onDisengaged: () => {
-            // The service ended the conversation itself: nothing to stop.
+            // A Disengaged StreamItem is a refusal, not a completion. The
+            // observed wire sequence is type 2 with the chat invocation ID,
+            // then an empty, correlated type 3 frame. Keep the socket alive
+            // for that terminal evidence just as for InternalError; never
+            // treat a refusal, foreign ID, timeout or bare close as teardown.
+            if (frame.type === 2 && frame.invocationId === invocationId && invocationSent && !stopSent) {
+              awaitingErrorEnd = true;
+            }
             serverEnded = true;
             log(t("log.disengaged"));
             fail(new CopilotDisengagedError());
