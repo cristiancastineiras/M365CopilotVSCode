@@ -15,7 +15,9 @@ mano.
   (URL del WebSocket, cabeceras de las peticiones y caché de MSAL).
 - **Sincronización:** el background lo envía al servidor local de la extensión
   de VS Code (`http://localhost:51827/token`) y lo reenvía si VS Code arranca
-  después.
+  después. Si VS Code no pudo abrir ese puerto (Windows reserva rangos de
+  puertos para Hyper-V, WSL2 y Docker), escucha en el `41827` o el `31827`, y
+  el background lo encuentra preguntando a `/health` en los tres puertos.
 - **Renovación:** unos 12 minutos antes de que caduque, pide uno nuevo a la
   pestaña de M365, después recarga esa pestaña y, si no hay ninguna, abre una en
   segundo plano — con backoff, y un badge rojo cuando hace falta que inicies

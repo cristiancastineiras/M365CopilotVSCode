@@ -50,12 +50,23 @@ interface Request {
   data?: string;
 }
 
-/** Load the userscript into a fake page. `vscode` decides what the local server answers (0 = down). */
+/** What VS Code's local server answers on `/health`. */
+const HEALTH = JSON.stringify({
+  status: "ok",
+  service: "m365-copilot-vscode",
+  pendingSignOut: null,
+});
+
+/**
+ * Load the userscript into a fake page. `vscode` decides what the local server
+ * answers (0 = down): a status — a 2xx on `/health` carries VS Code's own
+ * answer — or a status with the body some other program would send.
+ */
 function load(
   options: {
     top?: boolean;
     localStorage?: Record<string, string>;
-    vscode?: (request: Request) => number;
+    vscode?: (request: Request) => number | { status: number; body: string };
   } = {},
 ) {
   const gm = new Map<string, unknown>();
@@ -132,9 +143,12 @@ function load(
       details: Request & { onload: (r: unknown) => void; onerror: (r: unknown) => void },
     ) => {
       requests.push({ method: details.method, url: details.url, data: details.data });
-      const status = answer(details);
+      const reply = answer(details);
+      const status = typeof reply === "number" ? reply : reply.status;
+      const healthy = details.url.endsWith("/health") && status >= 200 && status < 300;
+      const responseText = typeof reply === "number" ? (healthy ? HEALTH : "") : reply.body;
       queueMicrotask(() =>
-        status ? details.onload({ status, responseText: "" }) : details.onerror({}),
+        status ? details.onload({ status, responseText }) : details.onerror({}),
       );
     },
   };
@@ -364,9 +378,58 @@ async function testVsCodeRejectsTheToken() {
   console.log("  ✓ si VS Code rechaza el token queda dicho, y se recupera al aceptarlo");
 }
 
+/**
+ * The usual port is reserved on the machine (Hyper-V, WSL2 or Docker on
+ * Windows), so VS Code listens on a fallback one: the token still arrives,
+ * and from then on it goes straight there.
+ */
+async function testVsCodeOnAFallbackPort() {
+  const page = load({ vscode: (request) => (request.url.includes(":41827/") ? 200 : 0) });
+  const hub = "wss://substrate.office.com/m365Copilot/Chathub/o@t";
+  page.openSocket(`${hub}?access_token=${jwt(60)}`);
+  await settle();
+  assert.deepEqual(
+    page.posts().map((post) => post.url),
+    ["http://localhost:51827/token", "http://localhost:41827/token"],
+    "tries the usual port, finds VS Code on the fallback one and sends there",
+  );
+  assert.equal(page.sync().vscodeReachable, true);
+  assert.equal(page.sync().lastError, null);
+  assert.equal(typeof page.sync().syncedTokenExp, "number");
+
+  page.openSocket(`${hub}?access_token=${jwt(90)}`);
+  await settle();
+  assert.equal(page.posts().length, 3, "the renewed token needs a single request");
+  assert.equal(page.posts()[2].url, "http://localhost:41827/token");
+  console.log("  ✓ con el puerto habitual reservado, encuentra VS Code en uno de reserva");
+}
+
+/**
+ * Something else listens on a fallback port and even answers `/health`: it is
+ * not VS Code, so the token must never be posted to it.
+ */
+async function testForeignServerOnAFallbackPort() {
+  const page = load({
+    vscode: (request) =>
+      request.url.includes(":41827/") ? { status: 200, body: JSON.stringify({ status: "ok" }) } : 0,
+  });
+  page.openSocket(`wss://substrate.office.com/m365Copilot/Chathub/o@t?access_token=${jwt(60)}`);
+  await settle();
+  assert.deepEqual(
+    page.posts().map((post) => post.url),
+    ["http://localhost:51827/token"],
+    "the token only goes to a port that identified itself as VS Code",
+  );
+  assert.equal(page.sync().vscodeReachable, false);
+  assert.equal(page.sync().lastError, "unreachable");
+  console.log("  ✓ un programa ajeno en un puerto de reserva no recibe el token");
+}
+
 await testWebSocketCaptureAndSync();
 await testEncryptedTokenOfPersonalAccounts();
 await testVsCodeRejectsTheToken();
+await testVsCodeOnAFallbackPort();
+await testForeignServerOnAFallbackPort();
 await testMsalCacheAndRenewal();
 await testHeadersAndVsCodeDown();
 await testFramesAndMenu();

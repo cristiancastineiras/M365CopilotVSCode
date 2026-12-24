@@ -40,7 +40,9 @@ export const sharedManifest: UserManifest = {
   permissions: ["storage", "tabs", "alarms", "cookies", "browsingData"],
   host_permissions: [
     // Necesario para que el background pueda hacer fetch al servidor local de
-    // la extensión de VS Code (http://localhost:51827) sin bloqueo de CORS.
+    // la extensión de VS Code (http://localhost:51827, o uno de sus puertos
+    // de reserva: ver TOKEN_SERVER_PORTS en @m365copilot/core) sin bloqueo de
+    // CORS. El patrón no puede limitar el puerto, así que ya los cubre todos.
     "http://localhost/*",
     // La API `cookies` exige permiso sobre la URL de cada cookie que se lee o
     // se borra, y `browsingData` sobre cada origen: la lista sale de
