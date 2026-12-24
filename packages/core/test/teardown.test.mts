@@ -234,6 +234,7 @@ interface MockServer {
 function startMockServer(options: {
   reply: Reply;
   stop: StopBehavior;
+  snapshotFrames?: unknown[];
   failFirstConnection?: boolean;
   handshakeErrorFirstConnection?: boolean;
   transientErrorFirstConnection?: boolean;
@@ -423,7 +424,11 @@ function startMockServer(options: {
                 }) + RS), 15);
                 return;
               }
-              socket.send(botUpdate([{ author: "bot", text: "Hola" }]));
+              if (options.snapshotFrames) {
+                for (const payload of options.snapshotFrames) {
+                  socket.send(JSON.stringify({type:1,target:"update",arguments:[payload]})+RS);
+                }
+              } else socket.send(botUpdate([{ author: "bot", text: "Hola" }]));
               if (options.errorCompletion) {
                 // The chat invocation completes WITH an error after the
                 // partial text: the client fails and closes locally, an
@@ -1961,7 +1966,36 @@ async function testStructuredToolCatalog() {
     assert.deepEqual(decoded, { calls: expected }, raw);
   }
 }
+async function testAuthoritativeSnapshots() {
+  const msg = (messageId:string, text:string) => ({author:"bot", messageId, text});
+  const server = await startMockServer({reply:"end-of-request",stop:"ack",snapshotFrames:[
+    {writeAtCursor:"Initial"},
+    {messages:[msg("first","Initial draft")]},
+    {writeAtCursor:" extra"},
+    {messages:[msg("first","Final citation [1]")]},
+    {messages:[msg("second"," repeated")]},
+    {messages:[msg("third"," repeated")]},
+    {messages:[msg("first","Final citation [2]")]},
+    {messages:[msg("third","")]},
+  ]});
+  let latest:string | undefined;
+  let legacy="";
+  let handle:CopilotTurnHandle|undefined;
+  try {
+    await within(streamCopilotTurnWithRetry({
+      profile:makeProfile(server.port), endpointBase:mockBase(server.port),prompt:"PROMPT",tone:null,
+      signal:new AbortController().signal,
+      callbacks:{onText:(delta)=>{legacy+=delta;},onTextSnapshot:(text:string)=>{latest=text;}},
+      onTurnHandle:h=>{handle=h;}
+    }),5000,"snapshot turn");
+    assert.equal(latest,"Final citation [2] repeated","authoritative replacements must not concatenate old snapshots");
+    assert.equal(legacy,"","snapshot consumer must not also receive append-only text");
+    assert.ok(handle);
+    await within(handle.teardown,5000,"snapshot teardown");
+  } finally {server.close();}
+}
 const tests: Array<[string, () => Promise<void>]> = [
+  ["authoritative snapshots replace edits and preserve separate messages",testAuthoritativeSnapshots],
   ["Nested tool schemas and quoted JSON array arguments", testStructuredToolCatalog],
   ["Disengaged requires exact empty completion, preserves error, and never retries", testDisengagedCompletion],
   ["InternalError requires exact completion and never retries", testInternalErrorCompletion],

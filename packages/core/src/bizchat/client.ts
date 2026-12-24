@@ -144,6 +144,9 @@ const MAX_TURN_MS = 5 * 60_000;
 export interface StreamCallbacks {
   /** Incremental assistant text. */
   onText: (delta: string) => void;
+  /** Opt-in authoritative turn text. Replacements include earlier messages in
+   * original order; when supplied, substitutes for append-only onText. */
+  onTextSnapshot?: (text: string) => void;
   /** Called once when the turn is fully complete. */
   onDone?: () => void;
   /** Web pages the answer cites (web turns, see {@link TurnMode}). */
@@ -1141,9 +1144,10 @@ export async function streamCopilotTurn(options: {
   const knownMessageText = new Map<string, string>();
   const NO_MESSAGE_ID = "__default__";
   let currentMessageId = NO_MESSAGE_ID;
+  let sawMessageSnapshot = false;
   let totalEmittedChars = 0;
 
-  const repetitionGuard = new RunawayRepetitionGuard();
+  let repetitionGuard = new RunawayRepetitionGuard();
 
   const runTurn = (resolve: () => void, reject: (error: unknown) => void): void => {
     /**
@@ -1281,16 +1285,23 @@ export async function streamCopilotTurn(options: {
      * that can detect it's stuck in a degenerate repetition loop instead of
      * making real progress, regardless of whether that garbage would later
      * be recognized as prose or as part of a tool call. */
-    const emit = (text: string) => {
+    const emit = (text: string, revision = false) => {
       // The turn already ended (stopped early, or failed) while this frame
       // was being read: nothing more reaches the caller.
       if (settled) return;
-      if (repetitionGuard.push(text)) {
+      const snapshot = callbacks.onTextSnapshot
+        ? [...knownMessageText.values()].join("")
+        : undefined;
+      // A replacement is not an appended chunk; don't feed obsolete text
+      // twice into the degenerate repetition detector.
+      if (snapshot !== undefined && revision) repetitionGuard = new RunawayRepetitionGuard();
+      if (repetitionGuard.push(snapshot !== undefined && revision ? snapshot : text)) {
         fail(new CopilotClientError(t("client.error.repetition")));
         return;
       }
       firstTextAt ??= Date.now();
-      callbacks.onText(text);
+      if (snapshot !== undefined) callbacks.onTextSnapshot!(snapshot);
+      else callbacks.onText(text);
     };
 
     /** `early`: the caller ended the turn (stopSignal) — the server is told to stop. */
@@ -1627,6 +1638,16 @@ export async function streamCopilotTurn(options: {
             }
 
             const id = messageId ?? NO_MESSAGE_ID;
+            // Deltas can arrive before any message ID. The first identified
+            // snapshot binds that provisional message rather than appending a
+            // second copy. An actual anonymous full snapshot is not inferred
+            // to be the same message.
+            if (callbacks.onTextSnapshot && !sawMessageSnapshot &&
+                id !== NO_MESSAGE_ID && knownMessageText.has(NO_MESSAGE_ID)) {
+              knownMessageText.set(id, knownMessageText.get(NO_MESSAGE_ID)!);
+              knownMessageText.delete(NO_MESSAGE_ID);
+            }
+            sawMessageSnapshot = true;
             currentMessageId = id;
             const known = knownMessageText.get(id);
             if (known === undefined) {
@@ -1644,12 +1665,12 @@ export async function streamCopilotTurn(options: {
               totalEmittedChars += add.length;
               if (add) emit(add);
             } else {
-              // Rare: the snapshot doesn't extend what we've already
-              // shown for this message (edited/replaced mid-stream) —
-              // best effort, surface the new text as-is.
+              // An edit replaces this message, not the entire turn.
+              // Snapshot consumers can replace provisional content; legacy
+              // append-only clients retain their original behavior.
               knownMessageText.set(id, text);
               totalEmittedChars += text.length;
-              emit(text);
+              emit(text, true);
             }
           },
           // Round-11 C1: the server's final completion frame (a completion
@@ -1959,9 +1980,9 @@ function consumeBotMessage(
   // messageType and no user-facing prose — skip them.
   if (messageType !== undefined && messageType !== null) return "skip";
 
-  if (typeof msg.text === "string" && msg.text) {
+  if (typeof msg.text === "string" && (msg.text || typeof msg.messageId === "string")) {
     const messageId = typeof msg.messageId === "string" ? msg.messageId : undefined;
-    if (msg.contentOrigin === "BotConnection") h.onCannedReply(msg.text, messageId, h.emitText);
+    if (msg.contentOrigin === "BotConnection" && msg.text) h.onCannedReply(msg.text, messageId, h.emitText);
     else h.emitText(msg.text, false, messageId);
     return "text";
   }
@@ -2314,6 +2335,14 @@ export async function streamCopilotTurnWithRetry(
       if (delta) emittedAny = true;
       options.callbacks.onText(delta);
     },
+    ...(options.callbacks.onTextSnapshot ? {
+      onTextSnapshot: (text: string) => {
+        // Preserve the existing retry gate even though append-only onText
+        // is not called for an opted-in snapshot consumer.
+        if (text) emittedAny = true;
+        options.callbacks.onTextSnapshot!(text);
+      },
+    } : {}),
   };
 
   // The wrapper's own contract handle, created up front so the consumer's
