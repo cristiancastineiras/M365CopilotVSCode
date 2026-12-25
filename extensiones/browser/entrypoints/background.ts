@@ -22,6 +22,8 @@ import {
   setStorage,
   securePairingStorage,
   clearCurrentProfileVerified,
+  readCaptureCutoff,
+  advanceLocalCaptureCutoff,
 } from "@/utils/storage";
 import { PairingJournal, hash, orderedPayload, validServerPeer, type Reservation } from "@/utils/pairingJournal";
 import { hardResetMicrosoftSession, type HardResetReport } from "@/utils/hardReset";
@@ -97,8 +99,10 @@ export default defineBackground(() => {
     const profile = buildProfile(store);
     if (!profile) return false;
     // A captured object may have survived a reset or a newer account switch.
-    const current = buildProfile(await getStorage("currentProfile"));
-    if (!current || current.accessToken !== profile.accessToken) return false;
+    const currentStore=await getStorage("currentProfile");
+    const current=buildProfile(currentStore);
+    const capturedAt=(store as {capturedAt?:unknown} | null)?.capturedAt;
+    if (!current || current.accessToken !== profile.accessToken || capturedAt !== currentStore?.capturedAt) return false;
 
     await patchStorage("syncState", { lastSyncAttemptAt: Date.now() });
 
@@ -111,7 +115,7 @@ export default defineBackground(() => {
     try {
       const settings = await getStorage("settings");
       const tokenHash = await hash(profile.accessToken);
-      const admission = await journal.reservePush(tokenHash);
+      const admission = await journal.reservePush(tokenHash,capturedAt,await readCaptureCutoff());
       if (admission.status === "held")
         throw new Error("Previous delivery or sign-out unresolved, or token retired. Do not replay.");
       if (admission.status === "ready") {
@@ -258,7 +262,7 @@ export default defineBackground(() => {
     const requestId = options.requestId ?? null;
     // Reserve a durable revocation intent before any browser-local clearing.
     // A crash or lost ACK leaves the pair held across service worker restarts.
-    const signout = await journal.reserveSignout();
+    const signout = await journal.reserveSignout(await advanceLocalCaptureCutoff());
     if (signout.status === "unpaired") {
       const legacy = await getStorage("pairedReceivers");
       if (legacy.some(peer=>peer?.pair?.remoteRole === "server"))
@@ -276,6 +280,9 @@ export default defineBackground(() => {
     if (requestId) await setStorage("handledSignOutId", requestId);
 
     const report = await hardResetMicrosoftSession({ driveTabId: options.driveTabId ?? null });
+    // Captures generated during logout are also stale. Persist this second
+    // fence before the paired server can acknowledge sign-out.
+    await journal.advanceCaptureCutoff(await advanceLocalCaptureCutoff());
     if (signout.status === "ready") await reportSignOutToServer(signout.reservation,requestId ?? crypto.randomUUID(),report);
     if (signout.status === "held") report.errors.push("Prior server sign-out unresolved. No replay; repair/re-pair required.");
     return report;
@@ -389,6 +396,10 @@ export default defineBackground(() => {
     PROFILE_UPDATED: async (data: any) => {
       await credentialFence.capture(async () => {
         if (await getStorage("paused")) return;
+        if (!await journal.acceptsCapture(data?.capturedAt,await readCaptureCutoff())) {
+          logger.warn("Stale or unverified capture timestamp ignored after session reset.");
+          return;
+        }
         const previous = await getStorage("currentProfile");
         if (!supersedesCapture(previous, data)) {
           logger.debug("Un frame publicó una captura que no mejora la guardada; se ignora");

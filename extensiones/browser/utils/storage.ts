@@ -115,6 +115,30 @@ async function requireTrustedStorage(): Promise<void> {
   return trustedStorage;
 }
 
+// The browser-local capture barrier also protects resets made before a
+// server pair exists. Paired state independently retains its own cutoff.
+const CAPTURE_CUTOFF_KEY="secureCaptureCutoff";
+const CAPTURE_CUTOFF_MARKER="secureCaptureCutoffInitialized";
+export async function readCaptureCutoff(): Promise<number> {
+  try {
+    const stored=await ext().storage.local.get([CAPTURE_CUTOFF_KEY,CAPTURE_CUTOFF_MARKER]);
+    if (!Object.hasOwn(stored,CAPTURE_CUTOFF_KEY)&&!Object.hasOwn(stored,CAPTURE_CUTOFF_MARKER)) return 0;
+    const value=stored[CAPTURE_CUTOFF_KEY];
+    if (stored[CAPTURE_CUTOFF_MARKER]!==true||typeof value!=="number"||!Number.isSafeInteger(value)||value<=0)
+      throw new Error("Invalid capture cutoff");
+    return value;
+  } catch { throw new Error("Capture freshness state unavailable. Credential delivery held."); }
+}
+export async function advanceLocalCaptureCutoff(now=Date.now()): Promise<number> {
+  if (!Number.isSafeInteger(now)||now<=0) throw new Error("Invalid capture cutoff");
+  const cutoff=Math.max(now,await readCaptureCutoff());
+  try {
+    await ext().storage.local.set({[CAPTURE_CUTOFF_KEY]:cutoff,[CAPTURE_CUTOFF_MARKER]:true});
+    if(await readCaptureCutoff()!==cutoff)throw new Error("Cutoff not verified");
+    return cutoff;
+  } catch { throw new Error("Could not verify capture freshness barrier. Credential delivery held."); }
+}
+
 /** Strict clearing, because a swallowed failure could retain an old profile
  * that would otherwise be eligible for a later fresh-sequence push. */
 export async function clearCurrentProfileVerified(): Promise<void> {

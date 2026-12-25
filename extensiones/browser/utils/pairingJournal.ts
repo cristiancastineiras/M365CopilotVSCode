@@ -7,6 +7,7 @@ export interface PairingState {
   readonly peer: PairedReceiverEndpoint;
   readonly fingerprint: string;
   readonly highwater: number;
+  readonly captureCutoff: number;
   readonly tokenReceipts: Record<string, Receipt>;
   readonly signout: Receipt | null;
   readonly priorSignouts: Receipt[];
@@ -31,6 +32,16 @@ function exact(keys: readonly string[], value: Record<string, unknown>): boolean
 }
 function sequence(value: unknown, allowZero = false): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= (allowZero ? 0 : 1);
+}
+function validCutoff(value: unknown): value is number {
+  return sequence(value,true);
+}
+/** Timestamp freshness only, never identity/authentication evidence. */
+function freshCapture(capturedAt: unknown, cutoff: number, now = Date.now()): boolean {
+  if (typeof capturedAt !== "string" || !validCutoff(cutoff)) return false;
+  const captured = Date.parse(capturedAt);
+  return Number.isSafeInteger(captured) && captured > cutoff && captured <= now &&
+    new Date(captured).toISOString() === capturedAt;
 }
 function validReceipt(value: unknown): value is Receipt {
   return obj(value) && exact(["sequence","status"],value) && sequence(value.sequence) &&
@@ -64,10 +75,10 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 async function validated(raw: unknown): Promise<PairingState> {
-  if (!obj(raw) || !exact(["version","peer","fingerprint","highwater","tokenReceipts","signout","priorSignouts","retired"],raw) ||
+  if (!obj(raw) || !exact(["version","peer","fingerprint","highwater","captureCutoff","tokenReceipts","signout","priorSignouts","retired"],raw) ||
       raw.version !== 2 || !validServerPeer(raw.peer) ||
       typeof raw.fingerprint !== "string" || raw.fingerprint !== await pairFingerprint(raw.peer) ||
-      !sequence(raw.highwater,true) || !obj(raw.tokenReceipts) ||
+      !sequence(raw.highwater,true) || !validCutoff(raw.captureCutoff) || !obj(raw.tokenReceipts) ||
       !Array.isArray(raw.retired) || raw.retired.length > MAX_RETIRED ||
       raw.retired.some(r=>typeof r!=="string"||!HEX.test(r)) ||
       new Set(raw.retired).size !== raw.retired.length || raw.retired.includes(await keyFingerprint(raw.peer))) throw fail();
@@ -76,7 +87,7 @@ async function validated(raw: unknown): Promise<PairingState> {
   const receipts = Object.entries(raw.tokenReceipts);
   if (!Array.isArray(raw.priorSignouts) ||
       receipts.length + raw.priorSignouts.length + (raw.signout === null ? 0 : 1) > MAX_RECEIPTS ||
-      (raw.signout !== null && !validReceipt(raw.signout)) ||
+      (raw.signout !== null && (!validReceipt(raw.signout) || raw.captureCutoff === 0)) ||
       (raw.signout === null && raw.priorSignouts.length !== 0)) throw fail();
   for (const [token, receipt] of receipts) {
     if (!HEX.test(token) || !validReceipt(receipt) || used.has(receipt.sequence)) throw fail();
@@ -129,18 +140,25 @@ export class PairingJournal {
           retired.length >= MAX_RETIRED) throw fail();
       retired = [...retired,oldKey];
     }
-    await this.persist({version:2,peer,fingerprint,highwater:0,tokenReceipts:{},signout:null,priorSignouts:[],retired});
+    await this.persist({version:2,peer,fingerprint,highwater:0,captureCutoff:prior?.captureCutoff??0,tokenReceipts:{},signout:null,priorSignouts:[],retired});
   }
   private reservation(state: PairingState): Reservation {
     return {peer:state.peer,fingerprint:state.fingerprint,sequence:state.highwater};
   }
-  async reservePush(tokenHash: string): Promise<{status:"confirmed"|"held"}|{status:"ready";reservation:Reservation}> {
+  async acceptsCapture(capturedAt: unknown, localCutoff = 0): Promise<boolean> {
     const state = await this.load();
-    if (!state || !HEX.test(tokenHash)) throw fail();
+    return validCutoff(localCutoff) && freshCapture(capturedAt, Math.max(state?.captureCutoff??0,localCutoff));
+  }
+  async reservePush(tokenHash: string, capturedAt: unknown, localCutoff = 0): Promise<{status:"confirmed"|"held"}|{status:"ready";reservation:Reservation}> {
+    const state = await this.load();
+    if (!state || !HEX.test(tokenHash) || !validCutoff(localCutoff)) throw fail();
+    if (!freshCapture(capturedAt,Math.max(state.captureCutoff,localCutoff))) return {status:"held"};
     if (state.signout && state.signout.status !== "confirmed") return {status:"held"};
     const existing = state.tokenReceipts[tokenHash];
     if (existing) {
-      const validCurrent = !state.signout || existing.sequence > state.signout.sequence;
+      // Only the head receipt describes the receiver's last known action.
+      // An earlier A ACK cannot certify A after B or an unknown later push.
+      const validCurrent = existing.sequence === state.highwater && (!state.signout || existing.sequence > state.signout.sequence);
       return {status:validCurrent && existing.status === "confirmed" ? "confirmed" : "held"};
     }
     if (state.highwater >= MAX_RECEIPTS) throw fail();
@@ -150,16 +168,27 @@ export class PairingJournal {
     return {status:"ready",reservation:this.reservation(next)};
   }
   /** Intent and sequence are durable BEFORE any local profile clearing. */
-  async reserveSignout(): Promise<{status:"unpaired"|"held"}|{status:"ready";reservation:Reservation}> {
+  async reserveSignout(cutoff = Date.now()): Promise<{status:"unpaired"|"held"}|{status:"ready";reservation:Reservation}> {
+    if (!validCutoff(cutoff) || cutoff === 0) throw fail();
     const state = await this.load();
     if (!state) return {status:"unpaired"};
-    if (state.signout && state.signout.status !== "confirmed") return {status:"held"};
+    const captureCutoff=Math.max(cutoff,state.captureCutoff);
+    if (state.signout && state.signout.status !== "confirmed") {
+      if (captureCutoff !== state.captureCutoff) await this.persist({...state,captureCutoff});
+      return {status:"held"};
+    }
     if (state.highwater >= MAX_RECEIPTS) throw fail();
     const highwater = state.highwater + 1;
     const priorSignouts = state.signout ? [...state.priorSignouts,state.signout] : state.priorSignouts;
-    const next: PairingState = {...state,highwater,priorSignouts,signout:{sequence:highwater,status:"started"}};
+    const next: PairingState = {...state,highwater,captureCutoff,priorSignouts,signout:{sequence:highwater,status:"started"}};
     await this.persist(next);
     return {status:"ready",reservation:this.reservation(next)};
+  }
+  /** Advance after local browser reset, before remote sign-out can be ACKed. */
+  async advanceCaptureCutoff(cutoff: number): Promise<void> {
+    if (!validCutoff(cutoff) || cutoff===0)throw fail();
+    const state=await this.load();
+    if (state && cutoff>state.captureCutoff) await this.persist({...state,captureCutoff:cutoff});
   }
   async record(reservation: Reservation, op:"push"|"signout", status:PairDeliveryStatus, tokenHash?:string): Promise<void> {
     const state = await this.load();
