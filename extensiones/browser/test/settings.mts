@@ -147,4 +147,3 @@ function testSanitizeReceiverPorts() {
 
 testSanitizeReceiverPorts();
 console.log("\nAll tests passed.");
-
