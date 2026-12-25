@@ -2,7 +2,7 @@
 // @name           M365 Copilot — token → VS Code
 // @name:es        M365 Copilot — token → VS Code
 // @namespace      https://github.com/cristiancastineiras/M365CopilotVSCode
-// @version        4.1.0
+// @version        4.2.0
 // @description    Captures your Microsoft 365 Copilot session token and sends it to the M365 Copilot extension for VS Code automatically (or lets you copy it).
 // @description:es Captura el token de tu sesión de Microsoft 365 Copilot y lo envía a la extensión M365 Copilot de VS Code automáticamente (o te deja copiarlo).
 // @author         Cristian Castineiras
@@ -163,7 +163,11 @@
 
 //#endregion
 //#region ../../packages/core/dist/capture.js
-/** Un token de verdad (un JWE envuelve un JWT) no se acerca a esto; algo mayor no es un token. */
+/** The BizChat audience — the one Copilot chat uses, as opposed to the generic Substrate one. */
+	function hasSydneyAudience(aud) {
+		return typeof aud === "string" && /substrate\.office\.com\/sydney/i.test(aud);
+	}
+	/** Un token de verdad (un JWE envuelve un JWT) no se acerca a esto; algo mayor no es un token. */
 	const MAX_JWT_CHARS = 16384;
 	/** Frames SignalR salientes que se llegan a inspeccionar. */
 	const MAX_FRAME_CHARS = 1048576;
@@ -232,6 +236,7 @@
 		if (!claims) return { diagnosis: "no-claims" };
 		if (!areClaimsUsable(claims, now)) return { diagnosis: "expired" };
 		if (current.accessToken === candidate) return { diagnosis: "duplicate" };
+		if (hasSydneyAudience(current.claims?.aud) && !hasSydneyAudience(claims.aud)) return { diagnosis: "weaker-audience" };
 		const currentExp = current.claims?.exp ?? 0;
 		if (claims.exp && currentExp && claims.exp < currentExp) return { diagnosis: "older-than-current" };
 		return {
