@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { getStorage, setStorage } from "@/utils/storage";
 import {
@@ -12,6 +12,7 @@ import {
   type SettingsLanguage,
 } from "@/utils/settings";
 import { sendMessage } from "@/utils/messaging";
+import { validServerPeer } from "@/utils/pairingJournal";
 import { t } from "@/utils/i18n";
 
 interface SettingsPanelProps {
@@ -38,6 +39,34 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [portsError, setPortsError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [pairStatus, setPairStatus] = useState<{configured:boolean;held:boolean;port?:number}>();
+  const [pairFile, setPairFile] = useState<File | null>(null);
+  const pairFileInput = useRef<HTMLInputElement>(null);
+  const [freshConfirmed, setFreshConfirmed] = useState(false);
+  const [pairNotice, setPairNotice] = useState("");
+
+  const provisionPair = async () => {
+    if (!freshConfirmed || !pairFile) return;
+    setBusy(true);
+    setPairNotice("");
+    try {
+      // A native local picker is the only key input. Never put key contents
+      // in React state, rendered controls, clipboard, or console diagnostics.
+      if (pairFile.size > 8192) throw new Error("Invalid pairing file");
+      const peer: unknown = JSON.parse(await pairFile.text());
+      if (!validServerPeer(peer)) throw new Error("Invalid pairing file");
+      await sendMessage("PROVISION_SERVER_PAIR", {peer,freshConfirmed:true});
+      setPairStatus(await sendMessage("GET_SERVER_PAIR_STATUS",undefined));
+      setPairNotice("Fresh local pairing saved. No credentials sent by provisioning.");
+    } catch {
+      setPairNotice("Pairing not saved. Verify the fresh server pair and local journal. Do not reuse an old key.");
+    } finally {
+      setPairFile(null);
+      if (pairFileInput.current) pairFileInput.current.value = "";
+      setFreshConfirmed(false);
+      setBusy(false);
+    }
+  };
 
   useEffect(() => {
     void (async () => {
@@ -48,6 +77,8 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
       setCustomJson(JSON.stringify(settings.models.custom, null, 2));
       setReceiverPorts(settings.receiver.ports.join(", "));
       setDeep(settings.debug.deep);
+      try { setPairStatus(await sendMessage("GET_SERVER_PAIR_STATUS",undefined)); }
+      catch { setPairStatus({configured:false,held:true}); }
     })();
   }, []);
 
@@ -203,6 +234,26 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
         />
         <span className="label">{t("settings.debugDeep")}</span>
       </label>
+
+      <fieldset className="field">
+        <legend className="label">Secure local M365 Server pairing</legend>
+        <p className="hint">
+          {pairStatus?.held ? "HELD: repair with a separately provisioned fresh pair. Never replay an unknown sign-out."
+            : pairStatus?.configured ? `Configured on loopback port ${pairStatus.port}` : "Not provisioned. Credential transfer is held."}
+        </p>
+        <p className="hint">Provision the matching server peer first with a new 256-bit random key and fresh IDs.
+          For repair, revoke the old server pair before replacing it here. This is only credential refresh, not browser inference fallback.</p>
+        <label className="field"><span className="label">Owner-provisioned local pairing JSON file</span>
+          <input className="input" type="file" accept=".json,application/json" ref={pairFileInput} disabled={busy}
+            onChange={e=>setPairFile(e.target.files?.[0]??null)} /></label>
+        <p className="hint">Select the owner-only pairing file. Its contents are not displayed or logged. Remove the temporary local file after import.</p>
+        <label className="field checkbox-row"><input type="checkbox" checked={freshConfirmed} disabled={busy}
+          onChange={e=>setFreshConfirmed(e.target.checked)} />
+          <span className="label">I provisioned a new matching server pair and revoked any old pair.</span></label>
+        <button className="button" disabled={busy||!freshConfirmed||!pairFile}
+          onClick={()=>void provisionPair()}>Provision fresh server pair</button>
+        {pairNotice&&<p className="hint" role="status">{pairNotice}</p>}
+      </fieldset>
 
       <div className="actions">
         <button

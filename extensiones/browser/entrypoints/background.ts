@@ -20,7 +20,10 @@ import {
   getStorage,
   patchStorage,
   setStorage,
+  securePairingStorage,
+  clearCurrentProfileVerified,
 } from "@/utils/storage";
+import { PairingJournal, hash, orderedPayload, validServerPeer, type Reservation } from "@/utils/pairingJournal";
 import { hardResetMicrosoftSession, type HardResetReport } from "@/utils/hardReset";
 
 import { buildTokenPayload } from "@/utils/syncPayload";
@@ -84,10 +87,7 @@ export default defineBackground(() => {
    * después de la captura) sin repetir POSTs a ciegas.
    */
   const credentialFence = new CredentialDeliveryFence();
-  const fingerprint=async(value:string):Promise<string>=>{
-    const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value));
-    return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,"0")).join("");
-  };
+  const journal = new PairingJournal(securePairingStorage);
   function sendProfileToVSCode(store: unknown): Promise<boolean> {
     return credentialFence.send(() => deliverProfile(store));
   }
@@ -109,36 +109,21 @@ export default defineBackground(() => {
     }
 
     try {
-      // El cuerpo es el perfil + los ajustes de la extensión: el backend los
-      // aplica (hoy VS Code ignora la clave `settings`; un servidor nuevo la lee).
       const settings = await getStorage("settings");
-      // Fan-out: el token se envía a TODOS los receptores configurados (p.
-      // ej. VS Code en 51827 y m365-copilot-server en 51829), no sólo al
-      // primero que responda.
-      const peers=await getStorage("pairedReceivers");
-      if(!Array.isArray(peers)||!peers.length)throw new Error("Explicit receiver pairing required; credential delivery held.");
-      const tokenHash=await fingerprint(profile.accessToken);
-      const current=await getStorage("pairedDelivery");
-      const journal=current?.tokenHash===tokenHash?current:{tokenHash,receipts:{}};
-      const ids=await Promise.all(peers.map(peer=>fingerprint(JSON.stringify([peer.port,peer.pair.localId,peer.pair.remoteId,peer.pair.keyHex]))));
-      const fresh=peers.map((peer,index)=>({peer,id:ids[index]!})).filter(({id})=>!journal.receipts[id]);
-      // Persist an at-most-once reservation BEFORE transport; a service
-      // worker crash or lost ACK leaves "started", never an automatic replay.
-      for(const {id} of fresh)journal.receipts[id]="started";
-      await setStorage("pairedDelivery",journal);
-      const stored=await getStorage("pairedDelivery");
-      if(stored?.tokenHash!==tokenHash||fresh.some(({id})=>stored.receipts[id]!=="started"))
-        throw new Error("Could not verify pairing delivery reservation; no send.");
-      if(fresh.length){
-        const replies=await postPairedReceivers(fresh.map(x=>x.peer),"push",JSON.stringify(buildTokenPayload(profile,settings)));
-        for(const [index,receipt] of replies.entries())journal.receipts[fresh[index]!.id]=receipt.status;
-        await setStorage("pairedDelivery",journal);
+      const tokenHash = await hash(profile.accessToken);
+      const admission = await journal.reservePush(tokenHash);
+      if (admission.status === "held")
+        throw new Error("Previous delivery or sign-out unresolved, or token retired. Do not replay.");
+      if (admission.status === "ready") {
+        const reservation = admission.reservation;
+        const [receipt] = await postPairedReceivers([reservation.peer],"push",
+          orderedPayload(reservation,JSON.stringify(buildTokenPayload(profile,settings))));
+        const status = receipt?.status ?? "unknown";
+        await journal.record(reservation,"push",status,tokenHash);
+        if (status !== "confirmed") throw new Error("Secure server delivery not confirmed. Do not replay.");
       }
-      const verified=await getStorage("pairedDelivery");
-      if(verified?.tokenHash!==tokenHash||ids.some(id=>verified.receipts[id]!=="confirmed"))
-        throw new Error("Not every explicit receiver confirmed delivery. Do not replay unresolved receipts.");
 
-      logger.info("Profile sent to VS Code successfully");
+      logger.info("Profile securely delivered to paired M365 server");
       await setStorage("lastSyncedAt", new Date().toISOString());
       await patchStorage("syncState", {
         syncedTokenExp: tokenStamp(profile),
@@ -237,14 +222,17 @@ export default defineBackground(() => {
    * que borre también el token que tenía guardado. Si no está escuchando no
    * pasa nada — su token lo borró antes de pedirlo.
    */
-  async function reportSignOutToVSCode(id: string | null, report: HardResetReport): Promise<void> {
+  async function reportSignOutToServer(reservation: Reservation, id: string, report: HardResetReport): Promise<void> {
     try {
-      const peers=await getStorage("pairedReceivers");
-      const receipts=await postPairedReceivers(peers,"signout",JSON.stringify({id,report}));
-      if(receipts.some(receipt=>receipt.status!=="confirmed"))
-        logger.warn("Not every explicitly paired receiver confirmed sign-out; do not replay.");
-    } catch (err) {
-      logger.debug("VS Code no recogió el aviso de cierre de sesión:", err);
+      const [receipt] = await postPairedReceivers([reservation.peer],"signout",
+        orderedPayload(reservation,JSON.stringify({id,report})));
+      const status = receipt?.status ?? "unknown";
+      await journal.record(reservation,"signout",status);
+      if (status !== "confirmed") throw new Error("Sign-out not confirmed");
+    } catch {
+      const message = "Paired server sign-out unconfirmed. Further credential delivery held until explicit repair/re-pair; no replay.";
+      report.errors.push(message);
+      logger.warn(message);
     }
   }
 
@@ -268,7 +256,15 @@ export default defineBackground(() => {
     options: { requestId?: string | null; driveTabId?: number | null },
   ) {
     const requestId = options.requestId ?? null;
-    await setStorage("currentProfile", null);
+    // Reserve a durable revocation intent before any browser-local clearing.
+    // A crash or lost ACK leaves the pair held across service worker restarts.
+    const signout = await journal.reserveSignout();
+    if (signout.status === "unpaired") {
+      const legacy = await getStorage("pairedReceivers");
+      if (legacy.some(peer=>peer?.pair?.remoteRole === "server"))
+        throw new Error("Legacy server pairing cannot establish ordered sign-out. Explicit repair required.");
+    }
+    await clearCurrentProfileVerified();
     await setStorage("lastSyncedAt", null);
     await setStorage("hasEverCaptured", false);
     await setStorage("refreshState", {
@@ -280,7 +276,8 @@ export default defineBackground(() => {
     if (requestId) await setStorage("handledSignOutId", requestId);
 
     const report = await hardResetMicrosoftSession({ driveTabId: options.driveTabId ?? null });
-    await reportSignOutToVSCode(requestId, report);
+    if (signout.status === "ready") await reportSignOutToServer(signout.reservation,requestId ?? crypto.randomUUID(),report);
+    if (signout.status === "held") report.errors.push("Prior server sign-out unresolved. No replay; repair/re-pair required.");
     return report;
   }
 
@@ -302,8 +299,47 @@ export default defineBackground(() => {
   // auto-renovador falla (una API que falta, un permiso ausente…), el popup y la
   // sincronización tienen que seguir funcionando. Justamente eso es lo que
   // rompía la extensión entera cuando `chrome.alarms` no existía.
+  // Only the extension's own popup, never a content script or arbitrary web
+  // origin, may configure a pairing. Do not echo the secret back to the UI.
+  function requirePairingPopup(sender: chrome.runtime.MessageSender): void {
+    if (sender.id !== ext().runtime.id || sender.url !== ext().runtime.getURL("popup.html"))
+      throw new Error("Explicit server pairing must be configured in the extension popup.");
+  }
+
   registerHandlers({
     PING: () => ({ status: "pong" as const }),
+
+    GET_SERVER_PAIR_STATUS: async (_payload,sender) => {
+      requirePairingPopup(sender);
+      try {
+        const state = await journal.load();
+        if (!state) return {configured:false,held:false};
+        return {configured:true,held:!!state.signout && state.signout.status !== "confirmed",port:state.peer.port};
+      } catch { return {configured:false,held:true}; }
+    },
+
+    PROVISION_SERVER_PAIR: async (payload,sender) => {
+      requirePairingPopup(sender);
+      if (payload?.freshConfirmed !== true || !validServerPeer(payload.peer))
+        throw new Error("Fresh server pairing authorization and valid identity/key required.");
+      return credentialFence.reset(async () => {
+        // Previously provisioned legacy peers cannot be silently reset to v2
+        // counter zero with their existing key.
+        let legacy: unknown;
+        try { legacy = (await ext().storage.local.get("pairedReceivers")).pairedReceivers; }
+        catch { throw new Error("Could not verify prior pairing configuration; no provisioning."); }
+        if (legacy !== undefined && !Array.isArray(legacy))
+          throw new Error("Prior pairing configuration invalid; explicit fresh repair required.");
+        if (Array.isArray(legacy) && legacy.some(peer=>peer?.pair?.keyHex === payload.peer.pair.keyHex))
+          throw new Error("Legacy pairing key cannot be reused. Provision a new server pair.");
+        await journal.provision(payload.peer);
+        // The old peer's sync receipt cannot suppress a normal refresh to
+        // the fresh pair; provisioning itself never transfers credentials.
+        await setStorage("lastSyncedAt",null);
+        await setStorage("syncState",{...EMPTY_SYNC_STATE});
+        return {status:"ok" as const};
+      });
+    },
 
     GET_PROFILE: async () => {
       const profile = await getStorage("currentProfile");

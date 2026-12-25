@@ -8,6 +8,7 @@
  */
 import { ext } from "./api";
 import type { PairedReceiverEndpoint, PairDeliveryStatus } from "./receiver";
+import type { PairingStorage, PairingState } from "./pairingJournal";
 
 import { DEFAULT_EXTENSION_SETTINGS, type ExtensionSettings } from "./settings";
 
@@ -97,6 +98,50 @@ const DEFAULTS: StorageSchema = {
 };
 
 const isStorageAvailable = (): boolean => Boolean(ext()?.storage?.local);
+
+// Pairing is not ordinary settings. Do not silently fall back to defaults on
+// read/write failure; keys must be invisible to content scripts.
+const PAIRING_KEY = "explicitServerPairingV2";
+const PROVISIONED_KEY = "explicitServerPairingV2Provisioned";
+let trustedStorage: Promise<void> | undefined;
+async function requireTrustedStorage(): Promise<void> {
+  if (!trustedStorage) trustedStorage = (async () => {
+    const storage = ext()?.storage?.local;
+    if (!storage || typeof storage.setAccessLevel !== "function")
+      throw new Error("Trusted extension storage unavailable. Secure server pairing held.");
+    try { await storage.setAccessLevel({accessLevel:"TRUSTED_CONTEXTS"}); }
+    catch { throw new Error("Trusted extension storage unavailable. Secure server pairing held."); }
+  })();
+  return trustedStorage;
+}
+
+/** Strict clearing, because a swallowed failure could retain an old profile
+ * that would otherwise be eligible for a later fresh-sequence push. */
+export async function clearCurrentProfileVerified(): Promise<void> {
+  try {
+    await ext().storage.local.set({currentProfile:null});
+    const stored = await ext().storage.local.get("currentProfile");
+    if (stored.currentProfile !== null) throw new Error("profile not cleared");
+  } catch { throw new Error("Local profile clear could not be verified. Credential delivery held."); }
+}
+
+export const securePairingStorage: PairingStorage = {
+  async read(): Promise<unknown> {
+    try {
+      const result = await ext().storage.local.get([PAIRING_KEY,PROVISIONED_KEY]);
+      if (!Object.hasOwn(result,PAIRING_KEY) && !Object.hasOwn(result,PROVISIONED_KEY)) return null;
+      await requireTrustedStorage();
+      const trusted = await ext().storage.local.get([PAIRING_KEY,PROVISIONED_KEY]);
+      if (trusted[PROVISIONED_KEY] !== true || !Object.hasOwn(trusted,PAIRING_KEY)) throw new Error("Pairing removed");
+      return trusted[PAIRING_KEY];
+    } catch { throw new Error("Secure pairing read failed. No credential delivery."); }
+  },
+  async write(state: PairingState): Promise<void> {
+    await requireTrustedStorage();
+    try { await ext().storage.local.set({[PAIRING_KEY]:state,[PROVISIONED_KEY]:true}); }
+    catch { throw new Error("Secure pairing write failed. No credential delivery."); }
+  },
+};
 
 export async function getStorage<K extends keyof StorageSchema>(key: K): Promise<StorageSchema[K]> {
   if (!isStorageAvailable()) return DEFAULTS[key];
