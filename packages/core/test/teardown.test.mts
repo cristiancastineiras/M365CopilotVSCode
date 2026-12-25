@@ -122,6 +122,9 @@ import {
   streamCopilotTurn,
   streamCopilotTurnWithRetry,
   CopilotClientError,
+  CopilotLicenseError,
+  isAccountLevelError,
+  serviceResultError,
   CopilotTeardownTimeoutError,
   CopilotUnconfirmedTeardownError,
   type CopilotTurnHandle,
@@ -241,6 +244,7 @@ function startMockServer(options: {
   transientResultFirstConnection?: boolean;
   errorCompletion?: boolean;
   internalErrorEnd?: "matching" | "foreign" | "missing" | "error";
+  licenseErrorCode?: string;
   disengagedEnd?: "matching" | "foreign" | "missing" | "error" | "result" | "noid" | "foreign-marker";
   hangUploads?: boolean;
   stopErrorValue?: unknown;
@@ -414,7 +418,9 @@ function startMockServer(options: {
               if (options.internalErrorEnd) {
                 socket.send(JSON.stringify({
                   type: 2, invocationId: frame.invocationId,
-                  item: { result: { value: "InternalError", message: "try again" } },
+                  item: { result: options.licenseErrorCode
+                    ? { value: "ForbiddenRequest", errorCode: options.licenseErrorCode }
+                    : { value: "InternalError", message: "try again" } },
                 }) + RS);
                 if (options.internalErrorEnd === "missing") socket.close();
                 else setTimeout(() => socket.send(JSON.stringify({
@@ -1882,11 +1888,12 @@ async function testWrapperHardCancelDuringPendingRetryGateBlocksRetry() {
   console.log("  ✓ R13 C3 wrapper hardCancel during pending retry gate -> no retry, teardown rejects");
 }
 
-async function testInternalErrorCompletion() {
-  for (const end of ["matching", "foreign", "missing", "error"] as const) {
+async function testInternalErrorCompletion(licenseErrorCode?: string) {
+  const terminals = ["matching", "foreign", "missing", "error"] as const;
+  for (const end of terminals) {
     let sent = 0;
     const server = await startMockServer({
-      reply: "partial", stop: "ack", internalErrorEnd: end,
+      reply: "partial", stop: "ack", internalErrorEnd: end, licenseErrorCode,
       onChatInvocation: () => { sent++; },
     });
     try {
@@ -1899,7 +1906,12 @@ async function testInternalErrorCompletion() {
       });
       assert.ok(handle);
       const closed = handle.teardown.then(() => true, () => false);
-      await assert.rejects(within(turn, 4000, "internal error"), /InternalError/);
+      if (licenseErrorCode) {
+        await assert.rejects(within(turn, 4000, "model license refusal"), (error: unknown) =>
+          error instanceof CopilotLicenseError && error.errorCode === licenseErrorCode);
+      } else {
+        await assert.rejects(within(turn, 4000, "internal error"), /InternalError/);
+      }
       assert.equal(await within(closed, 4000, "close"), end === "matching", end);
       assert.equal(sent, 1);
     } finally {
@@ -2011,11 +2023,24 @@ async function testLegacyCrossMessageDuplicate() {
   } finally {server.close();}
 }
 const tests: Array<[string, () => Promise<void>]> = [
+  ["Explicit model licence refusals are terminal account errors", async () => {
+    for (const errorCode of ["ClaudeUnavailableForLicense", "PremiumModelUnavailableForLicense"]) {
+      for (const paid of [false, true]) {
+        const error = serviceResultError({value: "ForbiddenRequest", errorCode}, "Claude_Sonnet", 0, paid);
+        assert.ok(error instanceof CopilotLicenseError);
+        assert.equal(error.errorCode, errorCode);
+        assert.equal(isAccountLevelError(error), true);
+      }
+    }
+    assert.equal(serviceResultError({value: "ForbiddenRequest"}, "Claude_Sonnet"), null);
+  }],
   ["legacy cross-message repeated content is deduplicated",testLegacyCrossMessageDuplicate],
   ["authoritative snapshots replace edits and preserve separate messages",testAuthoritativeSnapshots],
   ["Nested tool schemas and quoted JSON array arguments", testStructuredToolCatalog],
   ["Disengaged requires exact empty completion, preserves error, and never retries", testDisengagedCompletion],
   ["InternalError requires exact completion and never retries", testInternalErrorCompletion],
+  ["Model license refusal requires exact completion and never retries",
+    () => testInternalErrorCompletion("ClaudeUnavailableForLicense")],
   ["cancel -> stop-ack -> teardown resolves", testCancelStopAckResolvesTeardown],
   ["cancel -> no ack + open past grace -> teardown rejects", testCancelNoAckRejectsTeardown],
   ["normal completion -> teardown resolves", testNormalCompletionResolvesTeardown],

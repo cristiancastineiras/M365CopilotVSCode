@@ -540,6 +540,12 @@ export function serviceResultError(
     const window = quotaWindowOf(message);
     return new CopilotQuotaExhaustedError(tone, message, window, quotaResetAt(window, now));
   }
+  if (
+    result.errorCode === "ClaudeUnavailableForLicense" ||
+    result.errorCode === "PremiumModelUnavailableForLicense"
+  ) {
+    return new CopilotLicenseError(result.errorCode, message);
+  }
   if (result.errorCode === "InvalidCopilotLicense" || result.value === "InvalidCopilotLicense") {
     // On the paid scenario it is about the model the turn needed it for.
     if (paid && tone)
@@ -1699,6 +1705,10 @@ export async function streamCopilotTurn(options: {
           onServiceResult: (result) => {
             const known = serviceResultError(result, tone, Date.now(), selector?.paid ?? false);
             if (known) {
+              if (known instanceof CopilotLicenseError && result.value === "ForbiddenRequest" &&
+                  frame.type === 2 && frame.invocationId === invocationId && invocationSent && !stopSent) {
+                awaitingErrorEnd = true;
+              }
               debug(scope, `the service did not run the turn: ${known.constructor.name}`, result);
               fail(known);
               return;
