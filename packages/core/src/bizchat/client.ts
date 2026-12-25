@@ -1003,6 +1003,7 @@ export async function streamCopilotTurn(options: {
   // invocation was ever sent (no upstream operation exists to confirm); any
   // other close rejects it as unconfirmed.
   let normalCompletion = false;
+  let awaitingNormalEnd = false;
   let awaitingErrorEnd = false;
   let confirmedErrorEnd = false;
   let invocationSent = false;
@@ -1167,7 +1168,7 @@ export async function streamCopilotTurn(options: {
   let settled = false;
   let idleTimer: NodeJS.Timeout | undefined;
   let handshakeDone = false;
-  /** The server sent its final frame (stream item, completion or close): nothing left to stop. */
+  /** The transaction reached a terminal frame or explicit refusal: nothing left to stop. */
   let serverEnded = false;
   /** We sent the stop frame and are waiting for the server's ack to close. */
   let stopSent = false;
@@ -1217,7 +1218,7 @@ export async function streamCopilotTurn(options: {
       // close. hardCancelTransport terminates it.
       if (hardCancelRequested) return;
       try {
-        if (awaitingErrorEnd) {
+        if (awaitingErrorEnd || awaitingNormalEnd) {
           // Keep reading for the correlated completion. A timeout can only
           // terminate the socket, never certify an upstream teardown.
           stopTimer = setTimeout(() => ws.terminate(), 1000);
@@ -1557,7 +1558,12 @@ export async function streamCopilotTurn(options: {
           `← frame #${framesIn} ${describeFrame(frame)} (${chunk.length} chars) ${since()}`,
           chunk,
         );
-        if (frame.type === 2 || frame.type === 3 || frame.type === 7) serverEnded = true;
+        // StreamItems are not terminal merely because they are type 2.
+        // Ignore explicitly foreign stream frames before they can emit text,
+        // affect quota observations or terminate this invocation.
+        if (handshakeDone && (frame.type === 2 || (frame.type === 1 && frame.invocationId !== undefined)) &&
+            frame.invocationId !== invocationId) continue;
+        if (handshakeDone && frame.type === 3 && frame.invocationId === invocationId) serverEnded = true;
 
         // Our side already ended the turn. After a stop, only the completion
         // of OUR stop invocation is the ack (round-10 C2): a stale or foreign
@@ -1585,6 +1591,11 @@ export async function streamCopilotTurn(options: {
         // value rejects teardown too (the same convention handleFrame
         // already applies to the chat result channel).
         if (settled) {
+          if (awaitingNormalEnd && frame.type === 3 && frame.invocationId === invocationId) {
+            awaitingNormalEnd = false;
+            normalCompletion = !("error" in frame);
+            ws.close();
+          }
           if (awaitingErrorEnd && frame.type === 3 && frame.invocationId === invocationId) {
             awaitingErrorEnd = false;
             confirmedErrorEnd = !("error" in frame) && !("result" in frame);
@@ -1738,14 +1749,16 @@ export async function streamCopilotTurn(options: {
               emit(text, true);
             }
           },
-          // Round-11 C1: the server's final completion frame (a completion
-          // or Close frame for the chat invocation, or its EndOfRequest
-          // marker) ended the turn normally. A socket close after this
-          // resolves teardown; one without it never does.
-          onComplete: () => {
-            normalCompletion = true;
+          // Answer completion and upstream teardown are separate. A bare
+          // Close or no-id completion may deliver accumulated text, but
+          // only exact terminal correlation confirms teardown.
+          onComplete: (confirmed, waitForCompletion = false) => {
+            normalCompletion = confirmed;
+            serverEnded = confirmed;
+            awaitingNormalEnd = waitForCompletion;
             succeed();
           },
+          onEarlyComplete: () => succeed(true),
           onError: fail,
           onRejected: rejected,
           onServiceResult: (result) => {
@@ -1840,7 +1853,8 @@ export async function streamCopilotTurn(options: {
 interface FrameHandlers {
   /** `messageId` is present only for snapshot text (`isDelta === false`); deltas carry none. */
   emitText: (text: string, isDelta: boolean, messageId?: string) => void;
-  onComplete: () => void;
+  onComplete: (confirmed: boolean, waitForCompletion?: boolean) => void;
+  onEarlyComplete: () => void;
   onError: (error: Error) => void;
   /** The service turned the turn down; `reason` is its own words. */
   onRejected: (error: CopilotClientError, reason: string) => void;
@@ -1950,16 +1964,16 @@ function handleFrame(
   }
   // Close frame.
   if (type === 7) {
-    if (frame.error) h.onRejected(new CopilotClientError(String(frame.error)), String(frame.error));
-    else h.onComplete();
+    if ("error" in frame) h.onRejected(new CopilotClientError(String(frame.error)), String(frame.error));
+    else h.onComplete(false);
     return;
   }
   // Completion of our StreamInvocation.
   if (type === 3) {
     if (frame.invocationId === invocationId || frame.invocationId === undefined) {
-      if (frame.error)
+      if ("error" in frame)
         h.onRejected(new CopilotClientError(String(frame.error)), String(frame.error));
-      else h.onComplete();
+      else h.onComplete(frame.invocationId === invocationId);
     }
     return;
   }
@@ -2006,7 +2020,14 @@ function handleFrame(
       for (const m of messages) {
         const outcome = consumeBotMessage(m, mode, h);
         if (outcome === "end") {
-          h.onComplete();
+          // The connection-scoped update can mark the answer complete but
+          // cannot certify teardown without the chat invocation ID.
+          const correlated = frame.invocationId === invocationId;
+          h.onComplete(correlated, !correlated);
+          return;
+        }
+        if (outcome === "early") {
+          h.onEarlyComplete();
           return;
         }
         if (outcome === "filtered") {
@@ -2023,7 +2044,7 @@ function consumeBotMessage(
   m: unknown,
   mode: TurnMode,
   h: FrameHandlers,
-): "text" | "end" | "filtered" | "skip" {
+): "text" | "end" | "early" | "filtered" | "skip" {
   if (!m || typeof m !== "object") return "skip";
   const msg = m as Record<string, unknown>;
   if (msg.author !== "bot") return "skip";
@@ -2042,8 +2063,8 @@ function consumeBotMessage(
 
   // End marker. A web turn sends its search cards (`RenderCardRequest`)
   // while the answer is still coming, so there only EndOfRequest ends it.
-  if (messageType === "EndOfRequest" || (messageType === "RenderCardRequest" && mode === "tools"))
-    return "end";
+  if (messageType === "EndOfRequest") return "end";
+  if (messageType === "RenderCardRequest" && mode === "tools") return "early";
 
   // Control/meta frames (Progress, InternalSearchQuery, etc.) carry a
   // messageType and no user-facing prose — skip them.

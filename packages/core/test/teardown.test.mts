@@ -238,6 +238,7 @@ function startMockServer(options: {
   reply: Reply;
   stop: StopBehavior;
   snapshotFrames?: unknown[];
+  wireFrames?: (invocationId: string) => object[];
   failFirstConnection?: boolean;
   handshakeErrorFirstConnection?: boolean;
   transientErrorFirstConnection?: boolean;
@@ -430,6 +431,12 @@ function startMockServer(options: {
                 }) + RS), 15);
                 return;
               }
+              if (options.wireFrames) {
+                for (const response of options.wireFrames(frame.invocationId)) {
+                  socket.send(JSON.stringify(response) + RS);
+                }
+                return;
+              }
               if (options.snapshotFrames) {
                 for (const payload of options.snapshotFrames) {
                   socket.send(JSON.stringify({type:1,target:"update",arguments:[payload]})+RS);
@@ -448,6 +455,7 @@ function startMockServer(options: {
                 );
               } else if (options.reply === "end-of-request") {
                 socket.send(botUpdate([{ author: "bot", messageType: "EndOfRequest" }]));
+                socket.send(JSON.stringify({ type: 3, invocationId: frame.invocationId }) + RS);
               }
             }, 5);
           }
@@ -1921,7 +1929,7 @@ async function testInternalErrorCompletion(licenseErrorCode?: string) {
 }
 
 async function testDisengagedCompletion() {
-  for (const end of ["matching", "foreign", "missing", "error", "result", "noid", "foreign-marker"] as const) {
+  for (const end of ["matching", "foreign", "missing", "error", "result", "noid"] as const) {
     let sent = 0;
     const server = await startMockServer({
       reply: "partial", stop: "ack", disengagedEnd: end,
@@ -2022,7 +2030,62 @@ async function testLegacyCrossMessageDuplicate() {
     assert.equal(legacy,"hello world plus");
   } finally {server.close();}
 }
+async function testTerminalEvidence(kind: "close" | "noid" | "unbound-end" | "foreign" | "foreign-end" | "foreign-marker" | "tool" | "card") {
+  const controller = new AbortController();
+  const marker = "tool marker";
+  const server = await startMockServer({
+    reply: "partial", stop: "ack", wireFrames: id => {
+      const update = (text: string, invocationId = id) => ({
+        type: 2, invocationId, item: { messages: [{ author: "bot", text }] },
+      });
+      if (kind === "tool") return [update(marker)];
+      if (kind === "card") return [update("verified"), { type: 2, invocationId: id,
+        item: { messages: [{ author: "bot", messageType: "RenderCardRequest" }] } }];
+      if (kind === "foreign-marker") return [
+        { type: 2, invocationId: "999", item: { messages: [{ author: "bot", messageType: "Disengaged" }] } },
+        update("verified"), { type: 3, invocationId: id },
+      ];
+      if (kind === "unbound-end") return [update("verified"),
+        { type: 1, target: "update", arguments: [{ messages: [{ author: "bot", messageType: "EndOfRequest" }] }] }];
+      if (kind === "foreign") return [update("foreign", "999"), update("verified"), { type: 3, invocationId: id }];
+      if (kind === "foreign-end") return [
+        { type: 2, invocationId: "999", item: { messages: [{ author: "bot", messageType: "EndOfRequest" }] } },
+        update("verified"), { type: 3, invocationId: id },
+      ];
+      return [update("verified"), kind === "close" ? { type: 7 } : { type: 3 }];
+    },
+  });
+  let handle: CopilotTurnHandle | undefined;
+  let answer = "";
+  try {
+    await within(streamCopilotTurnWithRetry({
+      profile: makeProfile(server.port), endpointBase: mockBase(server.port), prompt: "test", tone: null,
+      signal: new AbortController().signal, stopSignal: controller.signal, mode: kind === "card" ? "tools" : undefined,
+      callbacks: { onText: text => { answer += text; if (kind === "tool") controller.abort(); } },
+      onTurnHandle: h => { handle = h; void h.teardown.catch(() => {}); },
+    }), 4000, kind);
+    assert.ok(handle);
+    if (kind === "close" || kind === "noid" || kind === "unbound-end") {
+      await assert.rejects(within(handle.teardown, 4000, kind), CopilotUnconfirmedTeardownError);
+    } else {
+      await within(handle.teardown, 4000, kind);
+    }
+    assert.equal(answer, kind === "tool" ? marker : "verified");
+    if (kind === "tool" || kind === "card") assert.equal(server.stops(), 1);
+  } finally {
+    handle?.hardCancel();
+    server.close();
+  }
+}
 const tests: Array<[string, () => Promise<void>]> = [
+  ["bare SignalR close cannot confirm teardown", () => testTerminalEvidence("close")],
+  ["no-id completion cannot confirm teardown", () => testTerminalEvidence("noid")],
+  ["unbound EndOfRequest cannot confirm teardown", () => testTerminalEvidence("unbound-end")],
+  ["foreign stream text ignored", () => testTerminalEvidence("foreign")],
+  ["foreign refusal ignored", () => testTerminalEvidence("foreign-marker")],
+  ["RenderCardRequest in tools mode requires stop", () => testTerminalEvidence("card")],
+  ["foreign EndOfRequest ignored", () => testTerminalEvidence("foreign-end")],
+  ["type2 tool stream item still requires confirmed stop", () => testTerminalEvidence("tool")],
   ["Explicit model licence refusals are terminal account errors", async () => {
     for (const errorCode of ["ClaudeUnavailableForLicense", "PremiumModelUnavailableForLicense"]) {
       for (const paid of [false, true]) {
