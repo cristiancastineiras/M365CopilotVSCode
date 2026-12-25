@@ -1543,7 +1543,7 @@ function startMockServer(
           if (frame.target === "chat") {
             // Verify the prompt we sent round-tripped.
             assert.equal(frame.arguments[0].message.text, "PROMPT");
-            setTimeout(() => streamReply(socket, ring), 5);
+            setTimeout(() => streamReply(socket, ring, frame.invocationId), 5);
           }
         }
       });
@@ -1555,11 +1555,12 @@ function botUpdate(messages: unknown[]) {
   return JSON.stringify({ type: 1, target: "update", arguments: [{ messages }] }) + RS;
 }
 
-function streamReply(socket: import("ws").WebSocket, ring: Ring) {
+function streamReply(socket: import("ws").WebSocket, ring: Ring, invocationId: string) {
   if (ring === "snapshot") {
     socket.send(botUpdate([{ author: "bot", text: "Hola" }]));
     socket.send(botUpdate([{ author: "bot", text: "Hola, mundo" }]));
     socket.send(botUpdate([{ author: "bot", messageType: "EndOfRequest" }]));
+    socket.send(JSON.stringify({ type: 3, invocationId }) + RS);
   } else {
     // delta mode: writeAtCursor increments, plus a control snapshot that
     // must NOT double-count, then completion frame type 3.
@@ -1570,7 +1571,7 @@ function streamReply(socket: import("ws").WebSocket, ring: Ring) {
       JSON.stringify({ type: 1, target: "update", arguments: [{ writeAtCursor: ", mundo" }] }) + RS,
     );
     socket.send(botUpdate([{ author: "bot", text: "Hola, mundo" }])); // snapshot ignored in delta mode
-    socket.send(JSON.stringify({ type: 3, invocationId: "0" }) + RS); // completion
+    socket.send(JSON.stringify({ type: 3, invocationId }) + RS); // completion
   }
 }
 
@@ -1672,7 +1673,7 @@ function start429ThenOkServer(
           }
           if (frame.target === "chat") {
             onChat?.(frame.arguments[0] as Record<string, unknown>);
-            setTimeout(() => streamReply(socket, ring), 5);
+            setTimeout(() => streamReply(socket, ring, frame.invocationId), 5);
           }
         }
       });
@@ -6991,6 +6992,7 @@ async function testDeepDebugTraceOfATurn() {
   const server = await startMockServer("snapshot");
   const profile = makeProfile(server.port);
   let text = "";
+  let teardown: Promise<void> | undefined;
   try {
     await streamCopilotTurn({
       profile,
@@ -6999,8 +7001,11 @@ async function testDeepDebugTraceOfATurn() {
       tone: null,
       signal: new AbortController().signal,
       callbacks: { onText: (d) => (text += d) },
+      onTurnHandle: handle => { teardown = handle.teardown; },
     });
-    await new Promise((resolve) => setTimeout(resolve, 80)); // the socket's close event
+    // The answer can settle before terminal evidence or socket close.
+    assert.ok(teardown);
+    await teardown;
   } finally {
     setDeepDebug(false);
     server.close();
@@ -7031,6 +7036,7 @@ async function testDeepDebugTraceOfATurn() {
   // Mode off: a whole turn leaves no deep trace at all.
   clearLog();
   const quiet = await startMockServer("snapshot");
+  let quietTeardown: Promise<void> | undefined;
   try {
     await streamCopilotTurn({
       profile: makeProfile(quiet.port),
@@ -7039,7 +7045,10 @@ async function testDeepDebugTraceOfATurn() {
       tone: null,
       signal: new AbortController().signal,
       callbacks: { onText: () => {} },
+      onTurnHandle: handle => { quietTeardown = handle.teardown; },
     });
+    assert.ok(quietTeardown);
+    await quietTeardown;
   } finally {
     quiet.close();
   }
