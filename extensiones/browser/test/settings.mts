@@ -39,6 +39,14 @@ assert.equal(observedModelGroups({included:{...observation,status:"empty",select
 assert.equal(currentObservedGroups({configured:true,usable:true,capturedAt:profile.capturedAt,modelDiscovery:{included:observation}},profile.capturedAt).length,1);
 assert.equal(currentObservedGroups({configured:true,usable:true,capturedAt:"different account",modelDiscovery:{included:observation}},profile.capturedAt).length,0);
 assert.equal(currentObservedGroups({configured:true,usable:false,capturedAt:profile.capturedAt,modelDiscovery:{included:observation}},profile.capturedAt).length,0);
+const menuEvidence={...observation,selectors:["Claude_Opus","Chat"],menus:[
+  {index:0,selectors:["Magic","Claude_Opus"]},{index:5,selectors:["Magic","Chat"]},{index:6,selectors:["Magic","Chat"]}]};
+assert.deepEqual(observedModelGroups({included:menuEvidence})[0]?.menus,menuEvidence.menus);
+assert.equal(observedModelGroups({included:{...observation,selectors:[],menus:[{index:0,selectors:["Magic"]}]}})[0]?.status,"success");
+assert.equal(observedModelGroups({included:{...menuEvidence,menus:[{index:0,selectors:["Magic"]},{index:0,selectors:["Chat"]}]}}).length,0);
+assert.equal(observedModelGroups({included:{...menuEvidence,menus:[{index:64,selectors:["Magic"]}]}}).length,0);
+assert.equal(observedModelGroups({included:{...menuEvidence,menus:[{index:0,selectors:["Magic","bad selector"]}]}}).length,0);
+assert.equal(currentObservedGroups({configured:true,usable:true,capturedAt:"different account",modelDiscovery:{included:menuEvidence}},profile.capturedAt).length,0);
 console.log("only current successful observed account menu selectors; unknown/failed and requested tone distinct");
 
 const globals=globalThis as unknown as {chrome?:unknown};

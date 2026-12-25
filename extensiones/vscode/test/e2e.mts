@@ -6821,6 +6821,24 @@ async function testModelMenuFetch() {
       (await load()).map((entry) => entry.tone),
       ["Chat", "Reasoning", "Gpt_5_6_Chat", "Gpt_5_6_Reasoning"],
     );
+    // Exact multi-menu observation: all returned gptList positions remain
+    // distinct without exposing Magic as another routable model.
+    const menu=(ids:string[])=>({clientPreferences:{modelSelectorMetadata:{availableModelSelectionOptions:ids.map(id=>({id}))}}});
+    body={gptList:[menu(["Magic","Claude_Opus"]),{},{},{},{},
+      menu(["Magic","Chat","Reasoning","Gpt_62_Chat","Gpt_62_Sol_Reasoning"]),
+      menu(["Magic","Chat","Reasoning","Gpt_62_Chat","Gpt_62_Sol_Reasoning"])]};
+    let multi:import("@m365copilot/core/bizchat").ModelMenuObservations|undefined;
+    const multiEntries=await fetchModelMenu({profile,endpointBase:mockBase(server.port),onObservations:value=>{multi=value;}});
+    assert.deepEqual(multiEntries.map(entry=>entry.tone),["Claude_Opus","Chat","Reasoning","Gpt_62_Chat","Gpt_62_Sol_Reasoning"]);
+    assert.deepEqual(multi?.included.menus?.map(menu=>menu.index),[0,5,6]);
+    assert.deepEqual(multi?.included.menus?.[0]?.selectors,["Magic","Claude_Opus"]);
+    assert.equal(multi?.included.status,"success");
+    assert.equal(multi?.paid.status,"failed");
+    body={gptList:[menu(["Magic"])]};
+    assert.deepEqual(await fetchModelMenu({profile,endpointBase:mockBase(server.port),onObservations:value=>{multi=value;}}),[]);
+    assert.equal(multi?.included.status,"success");
+    assert.deepEqual(multi?.included.menus,[{index:0,selectors:["Magic"]}]);
+    body=null;
     // No included menu: nothing (the caller keeps the last one).
     status.OfficeWebIncludedCopilot = 401;
     status.OfficeWebPaidCopilot = 200;

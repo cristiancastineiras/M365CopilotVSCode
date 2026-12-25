@@ -134,6 +134,7 @@ export default defineBackground(() => {
       expiresInMinutes?: number | null;
       capturedAt?: string | null;
       modelDiscovery?:unknown;
+      modelDiscoverySource?:unknown;
     } | null;
   }
 
@@ -145,6 +146,7 @@ export default defineBackground(() => {
     expiresInMinutes: number | null;
     capturedAt: string | null;
     modelDiscovery:ObservedModelGroup[];
+    modelDiscoverySource:"live"|"cached"|null;
   } | null> {
     try {
       const settings = await getStorage("settings");
@@ -160,7 +162,8 @@ export default defineBackground(() => {
           return {port:receiver.port,configured:p?.configured??false,
             usable:p?.usable??false,rejected:p?.rejected??false,
             expiresInMinutes:p?.expiresInMinutes??null,capturedAt:p?.capturedAt??null,
-            modelDiscovery:currentObservedGroups(p,(await getStorage("currentProfile"))?.capturedAt)};
+            modelDiscovery:currentObservedGroups(p,(await getStorage("currentProfile"))?.capturedAt),
+            modelDiscoverySource:p?.modelDiscoverySource==="cached"?"cached":p?.modelDiscoverySource==="live"?"live":null};
         }catch{/* next explicitly configured status source */}
       }
       return null;

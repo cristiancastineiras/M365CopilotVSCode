@@ -22,6 +22,7 @@ interface ServerStatus {
   expiresInMinutes: number | null;
   capturedAt: string | null;
   modelDiscovery: ObservedModelGroup[];
+  modelDiscoverySource?:"live"|"cached"|null;
 }
 
 interface ProfileState {
@@ -232,6 +233,7 @@ export default function App() {
           kind={profile.kind}
           modelDiscovery={profile.server?.capturedAt===profile.capturedAt&&profile.server?.usable
             ? profile.server.modelDiscovery : []}
+          modelDiscoverySource={profile.server?.modelDiscoverySource??null}
           requestedTone={profile.requestedTone}
         />
       ) : (

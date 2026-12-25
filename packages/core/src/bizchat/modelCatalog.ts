@@ -272,15 +272,79 @@ export function parseCustomModels(setting: unknown): ModelEntry[] {
  * is always offered anyway. Null when the answer has no menu at all (keep the
  * last one then).
  */
-export function parseModelMenu(json: unknown): ModelEntry[] | null {
-  const gpts = json && typeof json === "object" ? (json as { gptList?: unknown }).gptList : null;
-  if (!Array.isArray(gpts)) return null;
-  for (const gpt of gpts) {
-    const options = (gpt as MenuGpt | null)?.clientPreferences?.modelSelectorMetadata
-      ?.availableModelSelectionOptions;
-    if (Array.isArray(options)) return menuEntries(options, "").slice(0, MAX_MODELS);
+export interface ModelMenuGroup {
+  /** Original zero-based gptList index, never a model identifier. */
+  readonly index:number;
+  readonly selectors:readonly string[];
+}
+export interface ParsedModelMenu {
+  readonly entries:ModelEntry[];
+  readonly menus:readonly ModelMenuGroup[];
+}
+const MAX_MENU_GROUPS=64;
+const MAX_MENU_SELECTORS=128;
+const MAX_MENU_NODES=2048;
+const MAX_MENU_DEPTH=8;
+
+/** Preserve all returned menu provenance, deduplicate only the routable list.
+ * Bounds reject an oversized observation rather than silently treating a
+ * truncated response as the account's complete menu.
+ */
+export function parseModelMenus(json:unknown):ParsedModelMenu|null {
+  const gpts=json&&typeof json==="object"?(json as {gptList?:unknown}).gptList:null;
+  if(!Array.isArray(gpts)||gpts.length>MAX_MENU_GROUPS)return null;
+  const menus:ModelMenuGroup[]=[];
+  const entries=new Map<string,ModelEntry>();
+  const conflicts=new Set<string>();
+  let visited=0;
+  let bounded=false;
+  for(const [index,gpt] of gpts.entries()){
+    const options=(gpt as MenuGpt|null)?.clientPreferences?.modelSelectorMetadata?.availableModelSelectionOptions;
+    if(!Array.isArray(options))continue;
+    const selectors=new Set<string>();
+    const walk=(items:readonly unknown[],family:string,depth:number):void=>{
+      if(depth>MAX_MENU_DEPTH){bounded=true;return;}
+      for(const raw of items){
+        if(++visited>MAX_MENU_NODES){bounded=true;return;}
+        if(!raw||typeof raw!=="object"||Array.isArray(raw))continue;
+        const option=raw as Record<string,unknown>;
+        const title=cleanText(option.menuItemTitle,MAX_NAME_CHARS);
+        if(Array.isArray(option.itemGroup)){
+          walk(option.itemGroup,title??family,depth+1);
+          if(bounded)return;
+          continue;
+        }
+        // Native raw IDs only; @paid is our internal routing suffix, never
+        // inferred from a getgptlist item. Magic is Auto routing, not a model.
+        const id=typeof option.id==="string"&&TONE_PATTERN.test(option.id)?option.id:null;
+        if(!id)continue;
+        selectors.add(id);
+        if(selectors.size>MAX_MENU_SELECTORS){bounded=true;return;}
+        if(/^magic$/i.test(id))continue;
+        const tone=normalizeSelector(id);
+        if(!tone)continue;
+        const name=title&&family&&!title.toLowerCase().startsWith(family.toLowerCase())?family+" "+title:title;
+        const entry={tone,name,detail:cleanDetail(option.menuItemDescription)};
+        const prior=entries.get(tone);
+        if(!prior)entries.set(tone,entry);
+        else if(prior.name&&entry.name&&prior.name!==entry.name){
+          // One native selector in the same scenario cannot acquire another
+          // route from conflicting display labels. Retain only its identifier.
+          conflicts.add(tone);
+          entries.set(tone,{tone});
+        }else if(!conflicts.has(tone)&&!prior.name&&entry.name)entries.set(tone,entry);
+      }
+    };
+    walk(options,"",0);
+    if(bounded)return null;
+    menus.push({index,selectors:[...selectors]});
   }
-  return null;
+  return menus.length?{entries:[...entries.values()].slice(0,MAX_MODELS),menus}:null;
+}
+
+/** Backward-compatible aggregate of normalized routable selectors. */
+export function parseModelMenu(json: unknown): ModelEntry[] | null {
+  return parseModelMenus(json)?.entries??null;
 }
 
 /**
@@ -378,22 +442,6 @@ interface MenuGpt {
   };
 }
 
-function menuEntries(options: readonly unknown[], family: string): ModelEntry[] {
-  return options.flatMap((raw): ModelEntry[] => {
-    if (!raw || typeof raw !== "object") return [];
-    const option = raw as Record<string, unknown>;
-    const title = cleanText(option.menuItemTitle, MAX_NAME_CHARS);
-    if (Array.isArray(option.itemGroup)) return menuEntries(option.itemGroup, title ?? family);
-    const tone = typeof option.id === "string" ? normalizeSelector(option.id) : null;
-    if (!tone || /^magic$/i.test(tone)) return [];
-    // "Claude" › "Sonnet 5" reads "Claude Sonnet 5"; "GPT" › "GPT-6" stays "GPT-6".
-    const name =
-      title && family && !title.toLowerCase().startsWith(family.toLowerCase())
-        ? `${family} ${title}`
-        : title;
-    return [{ tone, name, detail: cleanDetail(option.menuItemDescription) }];
-  });
-}
 
 /**
  * One list from the menus of the two scenarios (see client.ts): `paid` is the
@@ -410,7 +458,9 @@ export function combineMenus(
   if (!paid) return [...included];
   const includedNames = new Map(included.map((entry) => [entry.tone, entry.name]));
   const combined = paid.map((entry) =>
-    includedNames.has(entry.tone) && includedNames.get(entry.tone) === entry.name
+    includedNames.has(entry.tone) && (!includedNames.get(entry.tone)||!entry.name)
+      ? {tone:entry.tone}
+      : includedNames.has(entry.tone) && includedNames.get(entry.tone) === entry.name
       ? entry
       : { ...entry, tone: normalizeSelector(`${entry.tone}${PAID_SUFFIX}`) ?? entry.tone },
   );

@@ -4,10 +4,10 @@ import { isEncryptedToken } from "../index";
 import { describeProfile, foreignAudience, type CopilotProfile } from "./profile";
 import {
   combineMenus,
-  parseModelMenu,
+  parseModelMenus,
   parseToneSelector,
   prettyTone,
-  type ModelEntry,
+  type ModelEntry, type ParsedModelMenu, type ModelMenuGroup,
 } from "./modelCatalog";
 import { RunawayRepetitionGuard } from "./repetitionGuard";
 import { bizChatLocale, formatMoment, t } from "./i18n";
@@ -2728,6 +2728,7 @@ export interface ModelMenuObservation {
   readonly status: "success" | "empty" | "failed" | "not_applicable";
   readonly observedAt: number;
   readonly selectors: readonly string[];
+  readonly menus?: readonly ModelMenuGroup[];
 }
 export interface ModelMenuObservations {
   readonly included: ModelMenuObservation;
@@ -2747,7 +2748,7 @@ export async function fetchModelMenu(options: {
   const menuFor = async (scenario: {
     scenario: string;
     licenseType?: string;
-  }): Promise<ModelEntry[]> => {
+  }): Promise<ParsedModelMenu> => {
     const params = new URLSearchParams({ request: "{}" });
     if (scenario.licenseType) params.set("licenseType", scenario.licenseType);
     const url = `${baseUrl}?${params.toString()}`;
@@ -2767,14 +2768,14 @@ export async function fetchModelMenu(options: {
     debug("models", `← getgptlist ${response.status} (${Date.now() - startedAt} ms)`);
     if (!response.ok)
       throw describeUpgradeFailure(response.status, response.statusText, profile.accessToken);
-    let menu: ModelEntry[] | null = null;
+    let menu: ParsedModelMenu | null = null;
     try {
-      menu = parseModelMenu(JSON.parse(body));
+      menu = parseModelMenus(JSON.parse(body));
     } catch {
       /* not JSON: reported below */
     }
     if (!menu) throw new CopilotClientError(`getgptlist: no model menu (${truncate(body, 200)})`);
-    debug("models", `model menu (${scenario.scenario}): ${menu.length} models`, menu);
+    debug("models", `model menu (${scenario.scenario}): ${menu.entries.length} models`, menu);
     return menu;
   };
   const included = scenarioFor(profile, false);
@@ -2784,11 +2785,12 @@ export async function fetchModelMenu(options: {
     menuFor(included),
     sameScenario ? Promise.resolve(null) : menuFor(paid),
   ]);
-  const observation = (scenario: string, outcome: PromiseSettledResult<ModelEntry[] | null>): ModelMenuObservation => ({
+  const observation = (scenario: string, outcome: PromiseSettledResult<ParsedModelMenu | null>): ModelMenuObservation => ({
     source: "getgptlist", scenario, observedAt: Date.now(),
     status: outcome.status === "rejected" ? "failed" :
-      outcome.value === null ? "not_applicable" : outcome.value.length ? "success" : "empty",
-    selectors: outcome.status === "fulfilled" ? (outcome.value ?? []).map(entry => entry.tone) : [],
+      outcome.value === null ? "not_applicable" : outcome.value.menus.some(menu=>menu.selectors.length>0) ? "success" : "empty",
+    selectors: outcome.status === "fulfilled" ? (outcome.value?.entries ?? []).map(entry => entry.tone) : [],
+    ...(outcome.status==="fulfilled"&&outcome.value?{menus:outcome.value.menus}:{}),
   });
   options.onObservations?.({
     included: observation(included.scenario, includedMenu),
@@ -2797,7 +2799,7 @@ export async function fetchModelMenu(options: {
   // Preserve admission policy: a paid menu is not a substitute for a failed
   // included lookup. Keep observation provenance independent of routing.
   if (includedMenu.status === "rejected") throw includedMenu.reason;
-  return combineMenus(includedMenu.value ?? [], paidMenu.status === "fulfilled" ? paidMenu.value : null);
+  return combineMenus(includedMenu.value.entries, paidMenu.status === "fulfilled" ? paidMenu.value?.entries??null : null);
 }
 
 /**

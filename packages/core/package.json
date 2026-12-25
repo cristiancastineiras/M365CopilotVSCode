@@ -28,7 +28,7 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsc -p tsconfig.json --watch --preserveWatchOutput",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --experimental-strip-types --import ./test/register.mjs test/teardown.test.mts && node --experimental-strip-types --import ./test/register.mjs test/streamHubLifecycle.test.mts",
+    "test": "node --experimental-strip-types --import ./test/register.mjs test/teardown.test.mts && node --experimental-strip-types --import ./test/register.mjs test/streamHubLifecycle.test.mts && node --experimental-strip-types --import ./test/register.mjs test/modelMenu.test.mts",
     "lint": "oxlint src"
   },
   "dependencies": {

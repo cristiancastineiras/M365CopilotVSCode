@@ -11,11 +11,12 @@ interface SettingsPanelProps {
   onClose:()=>void;
   kind:AccountKind|null;
   modelDiscovery:ObservedModelGroup[];
+  modelDiscoverySource:"live"|"cached"|null;
   requestedTone:string|null;
 }
 /** Retain owner-controlled local receiver ports; inference options live in
  * Server and VS Code, never the browser companion. */
-export function SettingsPanel({onClose,kind,modelDiscovery,requestedTone}:SettingsPanelProps){
+export function SettingsPanel({onClose,kind,modelDiscovery,modelDiscoverySource,requestedTone}:SettingsPanelProps){
   const [ports,setPorts]=useState("");
   const [busy,setBusy]=useState(false);
   const [saved,setSaved]=useState(false);
@@ -60,11 +61,16 @@ export function SettingsPanel({onClose,kind,modelDiscovery,requestedTone}:Settin
     </dl>
     <section className="technical-details" aria-label={t("detected.title")}>
         <h2 className="panel-title">{t("detected.title")}</h2>
+        {modelDiscovery.length>0&&modelDiscoverySource==="cached"&&<p className="hint">{t("detected.cached")}</p>}
         {modelDiscovery.length>0
           ? modelDiscovery.map(group=><div key={group.lane} className="field">
               <span className="label">{t(group.lane==="included"?"detected.included":"detected.paid")}</span>
               <span className="hint">{group.source} · {group.scenario} · {new Date(group.observedAt).toLocaleString()}</span>
-              {group.selectors.length>0?<ul>{group.selectors.map(id=><li key={id}>{id}</li>)}</ul>
+              {group.menus?group.menus.map(menu=><div key={menu.index} className="field">
+                <span className="label">{t("detected.menu",menu.index+1)}</span>
+                {menu.selectors.length>0?<ul>{menu.selectors.map(id=><li key={id}>{/^magic$/i.test(id)?t("detected.auto",id):id}</li>)}</ul>
+                  :<span className="hint">{t("detected.status.empty")}</span>}
+              </div>):group.selectors.length>0?<ul>{group.selectors.map(id=><li key={id}>{id}</li>)}</ul>
                 :<span className="hint">{t(`detected.status.${group.status}`)}</span>}
             </div>)
           : <p className="hint">{t("detected.unknown")}</p>}

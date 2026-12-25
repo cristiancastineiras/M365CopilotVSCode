@@ -42,6 +42,7 @@ export interface MessageMap {
       expiresInMinutes: number | null;
       capturedAt: string | null;
       modelDiscovery: ObservedModelGroup[];
+      modelDiscoverySource?:"live"|"cached"|null;
     } | null;
   };
   PROFILE_UPDATED: { request: any; response: { status: "ok" } };
