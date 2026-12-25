@@ -9,7 +9,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import {PairedRouter,type PeerPair} from "@m365copilot/core";
 
 const SCRIPT = readFileSync(new URL("../m365copilot-token.user.js", import.meta.url), "utf8");
 const CAPTURE_KEY = "m365copilot.capture.v1";
@@ -68,12 +67,9 @@ function load(
     top?: boolean;
     localStorage?: Record<string, string>;
     vscode?: (request: Request) => number | { status: number; body: string };
-    explicitPair?: {port:number;pair:PeerPair;router:PairedRouter};
   } = {},
 ) {
   const gm = new Map<string, unknown>();
-  if(options.explicitPair)gm.set("m365.pairedReceivers",JSON.stringify([{port:options.explicitPair.port,pair:options.explicitPair.pair}]));
-  const menuActions:(()=>void)[]=[];
   const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
   const requests: Request[] = [];
   const timers: { fn: () => void; ms: number }[] = [];
@@ -125,8 +121,6 @@ function load(
     navigator: { language: "en-US", userAgent: "Test UA" },
     URL,
     TextDecoder,
-    TextEncoder,
-    crypto:globalThis.crypto,
     atob,
     Headers,
     Request: globalThis.Request,
@@ -144,17 +138,11 @@ function load(
       return 1;
     },
     GM_setClipboard() {},
-    GM_registerMenuCommand: (caption: string,action:()=>void) => {menus.push(caption);menuActions.push(action);},
+    GM_registerMenuCommand: (caption: string) => menus.push(caption),
     GM_xmlhttpRequest: (
       details: Request & { onload: (r: unknown) => void; onerror: (r: unknown) => void },
     ) => {
       requests.push({ method: details.method, url: details.url, data: details.data });
-      if(options.explicitPair&&new URL(details.url).pathname.startsWith("/pair/")){
-        void options.explicitPair.router.handle(new URL(details.url).pathname,JSON.parse(details.data??"{}")).then(reply=>{
-          details.onload({status:200,responseText:JSON.stringify(reply),finalUrl:details.url});
-        },()=>details.onerror({}));
-        return;
-      }
       const reply = answer(details);
       const status = typeof reply === "number" ? reply : reply.status;
       const healthy = details.url.endsWith("/health") && status >= 200 && status < 300;
@@ -176,7 +164,6 @@ function load(
     requests,
     timers,
     menus,
-    manualSend:()=>menuActions[1]?.(),
     capture: () => read(CAPTURE_KEY),
     sync: () => read(SYNC_KEY),
     posts: () => requests.filter((request) => request.method === "POST"),
@@ -203,10 +190,14 @@ async function testWebSocketCaptureAndSync() {
     "wss://substrate.office.com/m365Copilot/Chathub/o@t?source=officeweb",
   );
 
-  // Unpaired capture must never become a credential delivery.
-  assert.equal(page.posts().length,0);
-  assert.equal(page.sync().syncedTokenExp,null);
-  assert.equal(page.sync().lastError,"pairing-required");
+  // Sent to VS Code right away, with the profile the extension expects.
+  const [post] = page.posts();
+  assert.equal(post.url, "http://localhost:51827/token");
+  const profile = JSON.parse(post.data!);
+  assert.equal(profile.accessToken, token);
+  assert.equal(profile.userAgent, "Test UA");
+  assert.equal(page.sync().syncedTokenExp, capture.claims.exp);
+  assert.equal(page.sync().vscodeReachable, true);
 
   // The chat frame confirms the hub and stores the invocation template.
   socket.send(`${JSON.stringify({ type: 4, target: "chat", arguments: [{ tone: "magic" }] })}\x1e`);
@@ -229,7 +220,7 @@ async function testWebSocketCaptureAndSync() {
   page.openSocket(`wss://substrate.office.com/m365Copilot/Chathub/o@t?access_token=${token}`);
   await settle();
   assert.equal(page.posts().length, posts);
-  console.log("  ✓ captura del WebSocket sin envío no autorizado");
+  console.log("  ✓ captura del WebSocket y envío inmediato a VS Code (una sola vez por token)");
 }
 
 async function testMsalCacheAndRenewal() {
@@ -259,7 +250,11 @@ async function testMsalCacheAndRenewal() {
   tick!.fn();
   await settle();
   assert.equal(page.capture().accessToken, renewed);
-  assert.equal(page.posts().length,0,"renewed tokens stay local without explicit manual pairing");
+  assert.equal(
+    JSON.parse(page.posts().at(-1)!.data!).accessToken,
+    renewed,
+    "the renewed token is sent too",
+  );
 
   // Older and expired tokens never replace the current one.
   page.openSocket(`wss://substrate.office.com/Chathub/o@t?access_token=${jwt(10)}`);
@@ -288,7 +283,7 @@ async function testHeadersAndVsCodeDown() {
   assert.equal(page.capture().accessToken, token);
   assert.equal(page.capture().tokenSource, "fetch-header");
   assert.equal(page.sync().vscodeReachable, false);
-  assert.equal(page.sync().lastError, "pairing-required");
+  assert.equal(page.sync().lastError, "unreachable");
   assert.equal(page.sync().syncedTokenExp, null);
 
   const xhr = new (page.window.XMLHttpRequest as new () => {
@@ -344,12 +339,17 @@ async function testEncryptedTokenOfPersonalAccounts() {
   });
   assert.equal(capture.endpoint, `${hub}?${query}`, "the long token does not cost the endpoint");
 
-  assert.equal(page.posts().length,0);
-  assert.equal(page.sync().syncedTokenExp,null);
+  // Sent to VS Code once, even with no `exp` to tell one token from another.
+  assert.equal(page.posts().length, 1);
+  const profile = JSON.parse(page.posts()[0].data!);
+  assert.equal(profile.accessToken, token);
+  assert.deepEqual(profile.claims, capture.claims);
+  assert.equal(profile.endpoint, capture.endpoint, "its first send is already complete");
+  assert.equal(typeof page.sync().syncedTokenExp, "number");
   page.openSocket(`${hub}?access_token=${token}&${query}`);
   await settle();
-  assert.equal(page.posts().length,0);
-  console.log("  ✓ JWE de cuentas personales: captura local, entrega en espera");
+  assert.equal(page.posts().length, 1);
+  console.log("  ✓ JWE de cuentas personales: se captura del hub del chat y se envía una vez");
 }
 
 /**
@@ -366,14 +366,16 @@ async function testVsCodeRejectsTheToken() {
     `${b64url({ alg: "dir", enc: "A256GCM" })}..aXY.${fill.repeat(40)}.dGFn`;
   page.openSocket(`${hub}?access_token=${token("Y")}`);
   await settle();
-  assert.equal(page.sync().lastError,"pairing-required");
-  assert.equal(page.sync().syncedTokenExp,null);
-  answer=200;
+  assert.equal(page.sync().lastError, "HTTP 400");
+  assert.equal(page.sync().vscodeReachable, true, "it does answer");
+  assert.equal(page.sync().syncedTokenExp, null, "but it does not have the token");
+
+  answer = 200;
   page.openSocket(`${hub}?access_token=${token("Z")}`);
   await settle();
-  assert.equal(page.posts().length,0,"raw success from an unpaired listener is irrelevant");
-  assert.equal(page.sync().syncedTokenExp,null);
-  console.log("  ✓ respuesta HTTP sin emparejamiento no autoriza el token");
+  assert.equal(page.sync().lastError, null);
+  assert.equal(typeof page.sync().syncedTokenExp, "number");
+  console.log("  ✓ si VS Code rechaza el token queda dicho, y se recupera al aceptarlo");
 }
 
 /**
@@ -386,12 +388,20 @@ async function testVsCodeOnAFallbackPort() {
   const hub = "wss://substrate.office.com/m365Copilot/Chathub/o@t";
   page.openSocket(`${hub}?access_token=${jwt(60)}`);
   await settle();
-  assert.equal(page.posts().length,0,"discovery cannot authorize credential delivery");
-  assert.equal(page.sync().syncedTokenExp,null);
+  assert.deepEqual(
+    page.posts().map((post) => post.url),
+    ["http://localhost:51827/token", "http://localhost:41827/token"],
+    "tries the usual port, finds VS Code on the fallback one and sends there",
+  );
+  assert.equal(page.sync().vscodeReachable, true);
+  assert.equal(page.sync().lastError, null);
+  assert.equal(typeof page.sync().syncedTokenExp, "number");
+
   page.openSocket(`${hub}?access_token=${jwt(90)}`);
   await settle();
-  assert.equal(page.posts().length,0);
-  console.log("  ✓ puerto de reserva no autoriza la entrega");
+  assert.equal(page.posts().length, 3, "the renewed token needs a single request");
+  assert.equal(page.posts()[2].url, "http://localhost:41827/token");
+  console.log("  ✓ con el puerto habitual reservado, encuentra VS Code en uno de reserva");
 }
 
 /**
@@ -407,38 +417,15 @@ async function testForeignServerOnAFallbackPort() {
   await settle();
   assert.deepEqual(
     page.posts().map((post) => post.url),
-    [],
-    "health-only identity cannot authorize credential delivery",
+    ["http://localhost:51827/token"],
+    "the token only goes to a port that identified itself as VS Code",
   );
   assert.equal(page.sync().vscodeReachable, false);
-  assert.equal(page.sync().lastError, "pairing-required");
+  assert.equal(page.sync().lastError, "unreachable");
   console.log("  ✓ un programa ajeno en un puerto de reserva no recibe el token");
 }
 
-async function testManualPairedDelivery() {
-  const pair={localId:"userscript-test",remoteId:"vscode-test",localRole:"userscript",remoteRole:"vscode",keyHex:"ab".repeat(32)} as const;
-  const token=jwt(60);
-  let applied=0;
-  const router=new PairedRouter([{localId:pair.remoteId,remoteId:pair.localId,localRole:pair.remoteRole,remoteRole:pair.localRole,keyHex:pair.keyHex}],async(op,body)=>{
-    assert.equal(op,"push");assert.equal(JSON.parse(body).accessToken,token);
-    applied++;return JSON.stringify({status:200,body:{success:true}});
-  });
-  const page=load({explicitPair:{port:51827,pair,router}});
-  page.openSocket(`wss://substrate.office.com/Chathub/o@t?access_token=${token}`);
-  await settle();
-  assert.equal(page.posts().length,0,"legacy capture remains manual");
-  page.manualSend();
-  for(let i=0;i<100&&page.sync().syncedTokenExp===null;i++)await new Promise(r=>setTimeout(r,20));
-  assert.equal(applied,1);
-  assert.equal(typeof page.sync().syncedTokenExp,"number");
-  assert.ok(page.posts().every(post=>!post.data?.includes(token)));
-  page.manualSend();await settle();
-  assert.equal(applied,1,"confirmed receipt is never replayed");
-  console.log("  ✓ manual explicit paired userscript delivery, no raw token");
-}
-
 await testWebSocketCaptureAndSync();
-await testManualPairedDelivery();
 await testEncryptedTokenOfPersonalAccounts();
 await testVsCodeRejectsTheToken();
 await testVsCodeOnAFallbackPort();

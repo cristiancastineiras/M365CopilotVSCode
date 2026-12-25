@@ -7,10 +7,8 @@
  * módulo, porque esas no sobreviven al siguiente despertar.
  */
 import { ext } from "./api";
-import type { PairedReceiverEndpoint, PairDeliveryStatus } from "./receiver";
-import type { PairingStorage, PairingState } from "./pairingJournal";
 
-import { DEFAULT_EXTENSION_SETTINGS, type ExtensionSettings } from "./settings";
+import { DEFAULT_EXTENSION_SETTINGS, sanitizeExtensionSettings, type ExtensionSettings } from "./settings";
 
 /** Estado del auto-renovador entre despertares del service worker. */
 export interface RefreshState {
@@ -75,9 +73,6 @@ export interface StorageSchema {
    * sign-out polling. The extension stays installed but does nothing (#54).
    */
   paused: boolean;
-  /** Explicit out-of-band pairing; not part of transmitted settings. */
-  pairedReceivers: PairedReceiverEndpoint[];
-  pairedDelivery: {tokenHash:string; receipts:Record<string,PairDeliveryStatus|"started">} | null;
 }
 
 const DEFAULTS: StorageSchema = {
@@ -93,30 +88,12 @@ const DEFAULTS: StorageSchema = {
   handledSignOutId: null,
   settings: DEFAULT_EXTENSION_SETTINGS,
   paused: false,
-  pairedReceivers: [],
-  pairedDelivery: null,
 };
 
 const isStorageAvailable = (): boolean => Boolean(ext()?.storage?.local);
 
-// Pairing is not ordinary settings. Do not silently fall back to defaults on
-// read/write failure; keys must be invisible to content scripts.
-const PAIRING_KEY = "explicitServerPairingV2";
-const PROVISIONED_KEY = "explicitServerPairingV2Provisioned";
-let trustedStorage: Promise<void> | undefined;
-async function requireTrustedStorage(): Promise<void> {
-  if (!trustedStorage) trustedStorage = (async () => {
-    const storage = ext()?.storage?.local;
-    if (!storage || typeof storage.setAccessLevel !== "function")
-      throw new Error("Trusted extension storage unavailable. Secure server pairing held.");
-    try { await storage.setAccessLevel({accessLevel:"TRUSTED_CONTEXTS"}); }
-    catch { throw new Error("Trusted extension storage unavailable. Secure server pairing held."); }
-  })();
-  return trustedStorage;
-}
-
-// The browser-local capture barrier also protects resets made before a
-// server pair exists. Paired state independently retains its own cutoff.
+// Browser-local capture barrier survives service worker restarts. It does
+// not depend on credential pairing or receiver state.
 const CAPTURE_CUTOFF_KEY="secureCaptureCutoff";
 const CAPTURE_CUTOFF_MARKER="secureCaptureCutoffInitialized";
 export async function readCaptureCutoff(): Promise<number> {
@@ -129,6 +106,12 @@ export async function readCaptureCutoff(): Promise<number> {
     return value;
   } catch { throw new Error("Capture freshness state unavailable. Credential delivery held."); }
 }
+/** Capture freshness only; not account or receiver identity proof. */
+export function isFreshCapture(capturedAt:unknown,cutoff:number,now=Date.now()):boolean {
+  if(typeof capturedAt!=="string"||!Number.isSafeInteger(cutoff)||cutoff<0)return false;
+  const captured=Date.parse(capturedAt);
+  return Number.isSafeInteger(captured)&&captured>cutoff&&captured<=now&&new Date(captured).toISOString()===capturedAt;
+}
 export async function advanceLocalCaptureCutoff(now=Date.now()): Promise<number> {
   if (!Number.isSafeInteger(now)||now<=0) throw new Error("Invalid capture cutoff");
   const cutoff=Math.max(now,await readCaptureCutoff());
@@ -140,7 +123,7 @@ export async function advanceLocalCaptureCutoff(now=Date.now()): Promise<number>
 }
 
 /** Strict clearing, because a swallowed failure could retain an old profile
- * that would otherwise be eligible for a later fresh-sequence push. */
+ * that would otherwise be eligible for a later push. */
 export async function clearCurrentProfileVerified(): Promise<void> {
   try {
     await ext().storage.local.set({currentProfile:null});
@@ -149,30 +132,13 @@ export async function clearCurrentProfileVerified(): Promise<void> {
   } catch { throw new Error("Local profile clear could not be verified. Credential delivery held."); }
 }
 
-export const securePairingStorage: PairingStorage = {
-  async read(): Promise<unknown> {
-    try {
-      const result = await ext().storage.local.get([PAIRING_KEY,PROVISIONED_KEY]);
-      if (!Object.hasOwn(result,PAIRING_KEY) && !Object.hasOwn(result,PROVISIONED_KEY)) return null;
-      await requireTrustedStorage();
-      const trusted = await ext().storage.local.get([PAIRING_KEY,PROVISIONED_KEY]);
-      if (trusted[PROVISIONED_KEY] !== true || !Object.hasOwn(trusted,PAIRING_KEY)) throw new Error("Pairing removed");
-      return trusted[PAIRING_KEY];
-    } catch { throw new Error("Secure pairing read failed. No credential delivery."); }
-  },
-  async write(state: PairingState): Promise<void> {
-    await requireTrustedStorage();
-    try { await ext().storage.local.set({[PAIRING_KEY]:state,[PROVISIONED_KEY]:true}); }
-    catch { throw new Error("Secure pairing write failed. No credential delivery."); }
-  },
-};
-
 export async function getStorage<K extends keyof StorageSchema>(key: K): Promise<StorageSchema[K]> {
   if (!isStorageAvailable()) return DEFAULTS[key];
 
   try {
     const result = await ext().storage.local.get({ [key]: DEFAULTS[key] });
-    return result[key] as StorageSchema[K];
+    // Old companion inference settings are inert even before the next save.
+    return (key==="settings"?sanitizeExtensionSettings(result[key]):result[key]) as StorageSchema[K];
   } catch (error) {
     console.error(`[storage] get("${key}") failed:`, error);
     return DEFAULTS[key];

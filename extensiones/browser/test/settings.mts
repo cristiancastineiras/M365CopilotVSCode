@@ -1,149 +1,63 @@
-/**
- * Tests de los ajustes de la extensión: `sanitizeExtensionSettings`
- * (utils/settings.ts) y `buildTokenPayload` (utils/syncPayload.ts).
- *
- * Ambos son puros a propósito, así que se prueban aquí directamente.
- *
- * Run: node --experimental-strip-types test/settings.mts
- */
 import assert from "node:assert/strict";
-
-import {
-  DEFAULT_EXTENSION_SETTINGS,
-  MAX_TURN_MINUTES,
-  MIN_TURN_MINUTES,
-  sanitizeExtensionSettings,
-} from "../utils/settings.ts";
+import { DEFAULT_EXTENSION_SETTINGS,sanitizeExtensionSettings } from "../utils/settings.ts";
 import { buildTokenPayload } from "../utils/syncPayload.ts";
+import { currentObservedGroups,observedModelGroups,lastObservedRequestTone } from "../utils/detectedModels.ts";
+import { advanceLocalCaptureCutoff,readCaptureCutoff,isFreshCapture,clearCurrentProfileVerified } from "../utils/storage.ts";
+import type {CopilotProfile} from "@m365copilot/core";
 
-function testSanitizeDefaults() {
-  // Cualquier cosa que no sea un objeto cae en los defaults enteros.
-  for (const raw of [undefined, null, 42, "es", []]) {
-    assert.deepEqual(sanitizeExtensionSettings(raw), DEFAULT_EXTENSION_SETTINGS);
-  }
-  // Un objeto vacío también: cada clave es opcional.
-  assert.deepEqual(sanitizeExtensionSettings({}), DEFAULT_EXTENSION_SETTINGS);
-  // Y un objeto parcial conserva lo válido y rellena el resto.
-  assert.deepEqual(sanitizeExtensionSettings({ language: "es" }), {
-    ...DEFAULT_EXTENSION_SETTINGS,
-    language: "es",
-  });
+for(const raw of [undefined,null,42,"es",[],{}])assert.deepEqual(sanitizeExtensionSettings(raw),DEFAULT_EXTENSION_SETTINGS);
+const old={language:"es",editor:{model:"Claude_Opus"},chat:{maxDurationMinutes:99},
+  models:{custom:["Legacy"]},debug:{deep:true},notifications:{tokenExpiry:false},receiver:{ports:[51827,51829]}};
+assert.deepEqual(sanitizeExtensionSettings(old),{receiver:{ports:[51827]}});
+assert.deepEqual(sanitizeExtensionSettings({receiver:{ports:[51829,"51827",51829]}}),{receiver:{ports:[51827]}});
+assert.deepEqual(sanitizeExtensionSettings({receiver:{ports:[51829]}}),{receiver:{ports:[51829]}});
+assert.deepEqual(sanitizeExtensionSettings({receiver:{ports:[]}}),{receiver:{ports:[]}});
+assert.deepEqual(sanitizeExtensionSettings({receiver:{ports:[80,70000,"invalid"]}}),{receiver:{ports:[]}});
+console.log("single receiver preference migration and no inference settings");
 
-  console.log("  ✓ sanitize: defaults ante entradas vacías o inválidas");
-}
+const profile:CopilotProfile={version:1,accessToken:"synthetic",endpoint:null,origin:"https://m365.cloud.microsoft",
+  userAgent:"test",invocationTemplate:{tone:"Claude_Opus"},invocationType:4,claims:null,capturedAt:"2026-01-01T00:00:00.000Z"};
+const stale={...profile,settings:old,editor:{model:"Wrong"},language:"es"};
+const payload=buildTokenPayload(stale);
+assert.deepEqual(payload,profile);
+for(const key of ["settings","editor","language","models","chat","debug"])assert.equal(Object.hasOwn(payload,key),false);
+assert.deepEqual(lastObservedRequestTone(profile),"Claude_Opus");
+assert.equal(lastObservedRequestTone({invocationTemplate:{tone:"invalid value"}}),null);
+console.log("raw normalized credential payload cannot transmit browser model/default/language/timeout overrides");
 
-function testSanitizeLanguageAndModel() {
-  assert.equal(sanitizeExtensionSettings({ language: "en" }).language, "en");
-  assert.equal(sanitizeExtensionSettings({ language: "fr" }).language, "auto");
-  assert.equal(sanitizeExtensionSettings({ language: 7 }).language, "auto");
+const observation={source:"getgptlist",scenario:"OfficeWebIncludedCopilot",status:"success",observedAt:123,
+  selectors:["Gpt_62_Chat","Claude_Opus","Claude_Opus"]};
+const groups=observedModelGroups({included:observation,paid:{...observation,scenario:"OfficeWebCopilot",status:"failed",
+  selectors:["Unverified"]},bundleCandidates:["StaticOnly"]});
+assert.deepEqual(groups.map(g=>g.selectors),[["Gpt_62_Chat","Claude_Opus"],[]]);
+assert.equal(observedModelGroups({included:{...observation,source:"builtin"}}).length,0);
+assert.equal(observedModelGroups({included:{...observation,selectors:["invalid model"]}}).length,0);
+assert.equal(observedModelGroups({included:{...observation,status:"empty",selectors:["NotObserved"]}})[0]?.selectors.length,0);
+assert.equal(currentObservedGroups({configured:true,usable:true,capturedAt:profile.capturedAt,modelDiscovery:{included:observation}},profile.capturedAt).length,1);
+assert.equal(currentObservedGroups({configured:true,usable:true,capturedAt:"different account",modelDiscovery:{included:observation}},profile.capturedAt).length,0);
+assert.equal(currentObservedGroups({configured:true,usable:false,capturedAt:profile.capturedAt,modelDiscovery:{included:observation}},profile.capturedAt).length,0);
+console.log("only current successful observed account menu selectors; unknown/failed and requested tone distinct");
 
-  assert.equal(sanitizeExtensionSettings({ editor: { model: "Claude_Sonnet" } }).editor.model, "Claude_Sonnet");
-  assert.equal(sanitizeExtensionSettings({ editor: { model: "" } }).editor.model, "auto");
-  assert.equal(sanitizeExtensionSettings({ editor: { model: 42 } }).editor.model, "auto");
-  assert.equal(sanitizeExtensionSettings({ editor: "roto" }).editor.model, "auto");
-
-  console.log("  ✓ sanitize: language y editor.model se validan");
-}
-
-function testSanitizeMaxDurationClamp() {
-  const minutes = (v: unknown) => sanitizeExtensionSettings({ chat: { maxDurationMinutes: v } }).chat.maxDurationMinutes;
-
-  assert.equal(minutes(0), MIN_TURN_MINUTES);
-  assert.equal(minutes(-5), MIN_TURN_MINUTES);
-  assert.equal(minutes(999), MAX_TURN_MINUTES);
-  assert.equal(minutes(8), 8);
-  assert.equal(minutes(3.6), 4); // redondeo
-  assert.equal(minutes("30"), 30); // string numérico (input del popup)
-  assert.equal(minutes("abc"), DEFAULT_EXTENSION_SETTINGS.chat.maxDurationMinutes);
-  assert.equal(minutes(Number.NaN), DEFAULT_EXTENSION_SETTINGS.chat.maxDurationMinutes);
-  assert.equal(minutes(undefined), DEFAULT_EXTENSION_SETTINGS.chat.maxDurationMinutes);
-
-  console.log("  ✓ sanitize: maxDurationMinutes se clamppea a 1..120");
-}
-
-function testSanitizeCustomModels() {
-  // Válidos: strings no vacíos y {tone[, name]}.
-  assert.deepEqual(sanitizeExtensionSettings({ models: { custom: ["Chat", { tone: "Claude_Sonnet", name: "Sonnet" }] } }).models.custom, [
-    "Chat",
-    { tone: "Claude_Sonnet", name: "Sonnet" },
-  ]);
-  // Inválidos se tiran: no-strings, strings vacíos, objetos sin tone.
-  assert.deepEqual(
-    sanitizeExtensionSettings({ models: { custom: ["", "  ", 42, null, {}, { tone: "" }, { tone: "Reasoning" }] } }).models.custom,
-    [{ tone: "Reasoning" }],
-  );
-  // name vacío -> sólo tone; lo que no es array -> [] (default).
-  assert.deepEqual(
-    sanitizeExtensionSettings({ models: { custom: [{ tone: "Chat", name: " " }] } }).models.custom,
-    [{ tone: "Chat" }],
-  );
-  assert.deepEqual(sanitizeExtensionSettings({ models: { custom: "Chat" } }).models.custom, []);
-  assert.deepEqual(sanitizeExtensionSettings({ models: "roto" }).models.custom, []);
-
-  console.log("  ✓ sanitize: models.custom filtra entradas inválidas");
-}
-
-function testSanitizeFlags() {
-  assert.equal(sanitizeExtensionSettings({ debug: { deep: true } }).debug.deep, true);
-  assert.equal(sanitizeExtensionSettings({ debug: { deep: "sí" } }).debug.deep, false);
-  // notifications.tokenExpiry por defecto es true: sólo baja con false explícito.
-  assert.equal(sanitizeExtensionSettings({}).notifications.tokenExpiry, true);
-  assert.equal(sanitizeExtensionSettings({ notifications: { tokenExpiry: false } }).notifications.tokenExpiry, false);
-  assert.equal(sanitizeExtensionSettings({ notifications: { tokenExpiry: 0 } }).notifications.tokenExpiry, true);
-
-  console.log("  ✓ sanitize: flags booleanos con default correcto");
-}
-
-function testBuildTokenPayload() {
-  const profile = { accessToken: "tok", capturedAt: "2026-01-01T00:00:00.000Z", exp: 123 };
-  const settings = sanitizeExtensionSettings({ language: "es", chat: { maxDurationMinutes: 30 } });
-
-  const payload = buildTokenPayload(profile, settings);
-
-  // Aditivo: el perfil va intacto y `settings` cuelga en la raíz.
-  assert.equal(payload.accessToken, "tok");
-  assert.equal(payload.capturedAt, "2026-01-01T00:00:00.000Z");
-  assert.deepEqual(payload.settings, settings);
-  assert.deepEqual(Object.keys(payload), [...Object.keys(profile), "settings"]);
-
-  // Serializa a lo que se hace POST: JSON con la clave settings.
-  const body = JSON.parse(JSON.stringify(payload));
-  assert.equal(body.settings.language, "es");
-  assert.equal(body.settings.chat.maxDurationMinutes, 30);
-
-  // No muta el perfil original.
-  assert.deepEqual(profile, { accessToken: "tok", capturedAt: "2026-01-01T00:00:00.000Z", exp: 123 });
-
-  console.log("  ✓ buildTokenPayload: perfil intacto + settings en la raíz del POST");
-}
-
-console.log("settings.ts / syncPayload.ts");
-testSanitizeDefaults();
-testSanitizeLanguageAndModel();
-testSanitizeMaxDurationClamp();
-testSanitizeCustomModels();
-testSanitizeFlags();
-testBuildTokenPayload();
-
-function testSanitizeReceiverPorts() {
-  // Default cuando falta o es inválido.
-  assert.deepEqual(sanitizeExtensionSettings({}).receiver.ports, [51827, 51829]);
-  assert.deepEqual(sanitizeExtensionSettings({ receiver: {} }).receiver.ports, [51827, 51829]);
-  assert.deepEqual(sanitizeExtensionSettings({ receiver: { ports: "nope" } }).receiver.ports, [51827, 51829]);
-  assert.deepEqual(sanitizeExtensionSettings({ receiver: { ports: [] } }).receiver.ports, [51827, 51829]);
-
-  // Enteros en rango, strings numéricos aceptados, duplicados fuera.
-  assert.deepEqual(
-    sanitizeExtensionSettings({ receiver: { ports: [51827, "51829", 51827, 70000, 80, 1.5] } }).receiver.ports,
-    [51827, 51829],
-  );
-
-  // Tope de la lista.
-  const many = Array.from({ length: 12 }, (_, i) => 20000 + i);
-  assert.equal(sanitizeExtensionSettings({ receiver: { ports: many } }).receiver.ports.length, 8);
-
-  console.log("  ✓ sanitizeExtensionSettings: receiver.ports (default, rango, duplicados, tope)");
-}
-
-testSanitizeReceiverPorts();
-console.log("\nAll tests passed.");
+const globals=globalThis as unknown as {chrome?:unknown};
+const originalChrome=globals.chrome;
+let values:Record<string,unknown>={currentProfile:profile};
+globals.chrome={runtime:{id:"synthetic"},storage:{local:{
+  get:async(keys:string|string[])=>Object.fromEntries((Array.isArray(keys)?keys:[keys]).filter(k=>Object.hasOwn(values,k)).map(k=>[k,values[k]])),
+  set:async(next:Record<string,unknown>)=>{values={...values,...next};},
+}}};
+try {
+  assert.equal(await readCaptureCutoff(),0);
+  const resetAt=Date.now()-5000;
+  assert.equal(await advanceLocalCaptureCutoff(resetAt),resetAt);
+  assert.equal(await advanceLocalCaptureCutoff(resetAt-1),resetAt);
+  assert.equal(isFreshCapture(new Date(resetAt-1).toISOString(),await readCaptureCutoff()),false);
+  assert.equal(isFreshCapture(new Date(resetAt).toISOString(),await readCaptureCutoff()),false);
+  assert.equal(isFreshCapture(new Date(resetAt+1).toISOString(),await readCaptureCutoff()),true);
+  assert.equal(isFreshCapture(new Date(Date.now()+5000).toISOString(),await readCaptureCutoff()),false);
+  assert.equal(isFreshCapture(undefined,await readCaptureCutoff()),false);
+  await clearCurrentProfileVerified();
+  assert.equal(values.currentProfile,null);
+  delete values.secureCaptureCutoff;
+  await assert.rejects(readCaptureCutoff(),/freshness state unavailable/);
+}finally{globals.chrome=originalChrome;}
+console.log("persistent local capture cutoff and verified reset clearing passed");

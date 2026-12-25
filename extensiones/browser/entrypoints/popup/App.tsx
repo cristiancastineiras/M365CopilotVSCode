@@ -7,6 +7,7 @@ import {
 } from "@m365copilot/core";
 import { ext } from "@/utils/api";
 import { sendMessage } from "@/utils/messaging";
+import {lastObservedRequestTone,type ObservedModelGroup} from "@/utils/detectedModels";
 import { getLocale, t, type MessageKey } from "@/utils/i18n";
 import { StatusRow, type Tone } from "./components/StatusRow";
 import { ConnectionArt } from "./components/ConnectionArt";
@@ -20,6 +21,7 @@ interface ServerStatus {
   rejected: boolean;
   expiresInMinutes: number | null;
   capturedAt: string | null;
+  modelDiscovery: ObservedModelGroup[];
 }
 
 interface ProfileState {
@@ -33,6 +35,7 @@ interface ProfileState {
   rejected: boolean;
   /** Estado del perfil en el backend local (m365-copilot-server), si responde. */
   server: ServerStatus | null;
+  requestedTone:string|null;
 }
 
 const EMPTY: ProfileState = {
@@ -43,6 +46,7 @@ const EMPTY: ProfileState = {
   kind: null,
   rejected: false,
   server: null,
+  requestedTone:null,
 };
 
 /** Qué está haciendo el auto-renovador, en un par de palabras, y con qué color. */
@@ -84,6 +88,7 @@ export default function App() {
         kind: status.accountKind,
         rejected: rejectedByVSCode(status.syncState.lastError),
         server: await sendMessage("GET_SERVER_STATUS", undefined),
+        requestedTone:lastObservedRequestTone(store),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -254,6 +259,20 @@ export default function App() {
         />
         <StatusRow label={t("row.renewal")} tone={renewal.tone} value={t(renewal.label)} />
       </dl>
+
+      <section className="panel" aria-label={t("detected.title")}>
+        <h2 className="panel-title">{t("detected.title")}</h2>
+        {profile.server?.capturedAt===profile.capturedAt&&profile.server?.usable&&profile.server.modelDiscovery.length>0
+          ? profile.server.modelDiscovery.map(group=><div key={group.lane} className="field">
+              <span className="label">{t(group.lane==="included"?"detected.included":"detected.paid")}</span>
+              <span className="hint">{group.source} · {group.scenario} · {new Date(group.observedAt).toLocaleString()}</span>
+              {group.selectors.length>0?<ul>{group.selectors.map(id=><li key={id}>{id}</li>)}</ul>
+                :<span className="hint">{t(`detected.status.${group.status}`)}</span>}
+            </div>)
+          : <p className="hint">{t("detected.unknown")}</p>}
+        {profile.requestedTone&&<p className="hint">{t("detected.requestTone",profile.requestedTone)}</p>}
+        <p className="hint">{t("detected.readOnly")}</p>
+      </section>
 
       {error && (
         <div className="message" role="alert">

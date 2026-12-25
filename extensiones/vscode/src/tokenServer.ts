@@ -3,8 +3,6 @@ import * as crypto from "node:crypto";
 import * as vscode from "vscode";
 import {
   DEFAULT_TOKEN_SERVER_PORTS,
-  PairedRouter,
-  type PeerPair,
   HEALTH_ENDPOINT_PATH,
   SIGNOUT_ENDPOINT_PATH,
   TOKEN_ENDPOINT_PATH,
@@ -115,7 +113,6 @@ export interface SignOutOutcome {
  */
 export class TokenAutoRefreshServer implements vscode.Disposable {
   private servers: http.Server[] = [];
-  private readonly pairedRouter: PairedRouter | null;
   /** Puertos en los que el servidor terminó escuchando (vacío si ninguno). */
   readonly boundPorts: number[] = [];
   private pendingSignOut: PendingSignOut | null = null;
@@ -137,25 +134,10 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
     store: ProfileStore,
     onTokenReceived?: (profile: CopilotProfile) => void,
     onTokenRejected?: (reason: string) => void,
-    pairedPeers?: readonly PeerPair[],
   ) {
     this.store = store;
     this.onTokenReceived = onTokenReceived;
     this.onTokenRejected = onTokenRejected;
-    this.pairedRouter = pairedPeers === undefined ? null : new PairedRouter(pairedPeers, async (op, body) => {
-      if (op === "pull") {
-        const profile = await this.store.get();
-        if (!profile) throw new Error("No stored profile");
-        return JSON.stringify(profile);
-      }
-      if (op === "signout") {
-        const outcome = await this.acceptSignOut(body);
-        return JSON.stringify({status:200,body:{success:true,id:outcome.id}});
-      }
-      const profile = await this.store.setFromPaste(body);
-      this.onTokenReceived?.(profile);
-      return JSON.stringify({status:200,body:{success:true,expiresAt:profile.claims?.exp}});
-    });
   }
 
   /**
@@ -193,7 +175,7 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
     );
 
     const handler: http.RequestListener = async (req, res) => {
-      if (!this.pairedRouter) traceRequest(req, res);
+      traceRequest(req, res);
       // GM_xmlhttpRequest (el que usa el userscript) no está sujeto a CORS y
       // normalmente no manda `Origin`, así que esas peticiones legítimas no
       // se ven afectadas por esta comprobación. Lo que sí bloqueamos es que
@@ -219,26 +201,6 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
         return;
       }
 
-      if(req.method==="POST"&&(req.url==="/pair/probe"||req.url==="/pair/transfer")){
-        if(!this.pairedRouter||(origin && !originAllowed)){
-          respond(res,403,{success:false,error:"Explicit pairing required"});return;
-        }
-        try{
-          const chunks:Buffer[]=[];let size=0;
-          for await(const chunk of req){
-            const value=Buffer.isBuffer(chunk)?chunk:Buffer.from(chunk);
-            size+=value.length;
-            if(size>MAX_BODY_BYTES*2+2048)throw new Error("request too large");
-            chunks.push(value);
-          }
-          const result=await this.pairedRouter.handle(req.url,JSON.parse(Buffer.concat(chunks).toString("utf8")));
-          respond(res,200,result);
-        }catch{respond(res,403,{success:false,error:"Paired request refused"});}
-        return;
-      }
-      if(this.pairedRouter&&(req.url===TOKEN_ENDPOINT_PATH||req.url===SIGNOUT_ENDPOINT_PATH)){
-        respond(res,403,{success:false,error:"Explicit pairing required"});return;
-      }
       // Pull side of the token contract: a local backend (m365-copilot-server)
       // with no stored profile GETs /token to fetch the profile stored here
       // instead of waiting for a push. Same origin policy as the POST below: a
@@ -302,7 +264,7 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
             );
           try {
             if (isSignOut) {
-              const outcome = await this.acceptSignOut(body);
+              const outcome = this.acceptSignOut(body);
               respond(res, 200, { success: true, id: outcome.id });
               return;
             }
@@ -332,8 +294,7 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
           status: "ok",
           service: "m365-copilot-vscode",
           ports: [...this.boundPorts],
-          // Public health is not an authenticated instruction to sign out.
-          pendingSignOut: this.pairedRouter ? null : this.pendingSignOut,
+          pendingSignOut: this.pendingSignOut,
         });
         return;
       }
@@ -341,7 +302,7 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
       respond(res, 404);
     };
 
-    if (!this.pairedRouter && ports.length === 1 && ports[0] === TOKEN_SERVER_PORT) {
+    if (ports.length === 1 && ports[0] === TOKEN_SERVER_PORT) {
       const server = http.createServer(handler);
       this.servers.push(server);
       void listenOnTokenServerPort(server).then(result => {
@@ -373,7 +334,7 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
           log(t("log.server.error", error.message));
         }
       });
-      server.listen(port, this.pairedRouter ? "127.0.0.1" : TOKEN_SERVER_HOST, () => {
+      server.listen(port, TOKEN_SERVER_HOST, () => {
         this.boundPorts.push(port);
         log(t("log.server.listening", port));
       });
@@ -387,7 +348,7 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
    * sin que este lado sepa nada, y dejar el token vivo sería mentir sobre el
    * estado de la sesión.
    */
-  private async acceptSignOut(body: string): Promise<SignOutOutcome> {
+  private acceptSignOut(body: string): SignOutOutcome {
     let id: string | null = null;
     let report: SignOutReport | undefined;
     try {
@@ -400,7 +361,7 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
       // es que ocurrió. Se trata como uno sin id ni informe.
     }
     this.cancelSignOut(id ?? undefined);
-    await this.store.clear();
+    void this.store.clear();
     log(t("log.server.signedOut", id ?? "—"));
     debug("http", "the browser confirmed the sign-out", () => ({ id, report }));
     const outcome: SignOutOutcome = { id, report };
@@ -409,7 +370,7 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
   }
 
   dispose(): void {
-    this.pairedRouter?.revoke();
+    this.signedOut.dispose();
     if (this.servers.length > 0) {
       for (const server of this.servers) if (server.listening) server.close();
       this.servers = [];

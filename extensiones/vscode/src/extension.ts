@@ -9,7 +9,6 @@ import { M365InlineCompletionProvider } from "./completions";
 import { M365CopilotProvider } from "./provider";
 import { ProfileStore } from "./secrets";
 import { TokenAutoRefreshServer } from "./tokenServer";
-import { parseExplicitPeerPairs, type PeerPair } from "@m365copilot/core";
 import { WorkspaceEditManager } from "../tools/writeFile";
 import {
   minutesUntilExpiry,
@@ -134,9 +133,6 @@ export function activate(context: vscode.ExtensionContext): TestingApi | undefin
   // The browser retries every 30 s: once per reason is enough.
   const rejectionsShown = new Set<string>();
   onTokenRejected((accessToken) => void store.markRejected(accessToken));
-  let receiverPeers: PeerPair[] = [];
-  try { receiverPeers = parseExplicitPeerPairs(process.env.M365_VSCODE_RECEIVER_PEERS, "vscode"); }
-  catch { log("Explicit receiver pairing invalid; credential delivery held."); }
   const tokenServer = new TokenAutoRefreshServer(
     store,
     (profile) => {
@@ -152,7 +148,6 @@ export function activate(context: vscode.ExtensionContext): TestingApi | undefin
       rejectionsShown.add(reason);
       void vscode.window.showWarningMessage(t("server.tokenRejected", reason));
     },
-    receiverPeers,
   );
   tokenServer.start();
   // The local project index (RAG): context for every request, tools, search.

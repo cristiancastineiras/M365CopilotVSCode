@@ -1,6 +1,4 @@
 import {
-  HEALTH_ENDPOINT_PATH,
-  TokenServerLocator,
   accountKind,
   isTokenUsable,
   profileFromCapture,
@@ -8,10 +6,8 @@ import {
   supersedesCapture,
   tokenStamp,
   type CopilotProfile,
-  TOKEN_SERVER_PORT,
-  isTokenServerHealth,
 } from "@m365copilot/core";
-import { CredentialDeliveryFence, fetchReceiver, postPairedReceivers } from "@/utils/receiver";
+import { CredentialDeliveryFence, localServerRequest } from "@/utils/receiver";
 import { ext } from "@/utils/api";
 import { registerHandlers } from "@/utils/messaging";
 import {
@@ -20,15 +16,15 @@ import {
   getStorage,
   patchStorage,
   setStorage,
-  securePairingStorage,
   clearCurrentProfileVerified,
   readCaptureCutoff,
   advanceLocalCaptureCutoff,
+  isFreshCapture,
 } from "@/utils/storage";
-import { PairingJournal, hash, orderedPayload, validServerPeer, type Reservation } from "@/utils/pairingJournal";
 import { hardResetMicrosoftSession, type HardResetReport } from "@/utils/hardReset";
 
 import { buildTokenPayload } from "@/utils/syncPayload";
+import {currentObservedGroups,type ObservedModelGroup} from "@/utils/detectedModels";
 import { logger } from "@/utils/logger";
 import { t } from "@/utils/i18n";
 import {
@@ -39,43 +35,11 @@ import {
   setupTokenRefresher,
 } from "@/utils/tokenRefresher";
 
-/** How long a candidate port gets to answer `/health`. */
-const HEALTH_TIMEOUT_MS = 3000;
-
 /** `syncState.lastError` when the stored token had already expired (not sent). */
 const TOKEN_EXPIRED_SYNC_ERROR = "token-expired";
 
 export default defineBackground(() => {
   logger.info("M365 Copilot Background Script loaded", { id: ext().runtime.id });
-
-  /**
-   * Dónde escucha VS Code. No siempre es el puerto de siempre: si en ese
-   * equipo está reservado (Hyper-V, WSL2 o Docker en Windows), el servidor
-   * abre uno de reserva y aquí se le encuentra preguntando a `/health`.
-   */
-  const vscode = new TokenServerLocator(async (baseUrl) => {
-    // Con límite: en un puerto de reserva puede haber otro programa que acepte
-    // la conexión y no conteste nunca, y la búsqueda se quedaría esperándole.
-    const res = await fetch(`${baseUrl}${HEALTH_ENDPOINT_PATH}`, {
-      method: "GET",
-      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
-    });
-    return res.ok ? await res.json() : null;
-  });
-
-  async function effectivePorts(ports: readonly number[]): Promise<number[]> {
-    if (!ports.includes(TOKEN_SERVER_PORT)) return [...ports];
-    // Prefer the configured historical port when it still belongs to M365.
-    try {
-      const res = await fetch("http://localhost:" + TOKEN_SERVER_PORT + HEALTH_ENDPOINT_PATH, {
-        signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
-      });
-      if (res.ok && isTokenServerHealth(await res.json())) return [...ports];
-    } catch { /* default port unavailable */ }
-    const health = await vscode.locate();
-    if (!health) return ports.filter(port => port !== TOKEN_SERVER_PORT);
-    return [...new Set(ports.map(port => port === TOKEN_SERVER_PORT ? vscode.port : port))];
-  }
 
   // Construye un perfil completo a partir del store crudo (misma forma que el userscript).
   function buildProfile(store: any): CopilotProfile | null {
@@ -89,7 +53,6 @@ export default defineBackground(() => {
    * después de la captura) sin repetir POSTs a ciegas.
    */
   const credentialFence = new CredentialDeliveryFence();
-  const journal = new PairingJournal(securePairingStorage);
   function sendProfileToVSCode(store: unknown): Promise<boolean> {
     return credentialFence.send(() => deliverProfile(store));
   }
@@ -114,20 +77,15 @@ export default defineBackground(() => {
 
     try {
       const settings = await getStorage("settings");
-      const tokenHash = await hash(profile.accessToken);
-      const admission = await journal.reservePush(tokenHash,capturedAt,await readCaptureCutoff());
-      if (admission.status === "held")
-        throw new Error("Previous delivery or sign-out unresolved, or token retired. Do not replay.");
-      if (admission.status === "ready") {
-        const reservation = admission.reservation;
-        const [receipt] = await postPairedReceivers([reservation.peer],"push",
-          orderedPayload(reservation,JSON.stringify(buildTokenPayload(profile,settings))));
-        const status = receipt?.status ?? "unknown";
-        await journal.record(reservation,"push",status,tokenHash);
-        if (status !== "confirmed") throw new Error("Secure server delivery not confirmed. Do not replay.");
-      }
-
-      logger.info("Profile securely delivered to paired M365 server");
+      if (!isFreshCapture(capturedAt,await readCaptureCutoff()))
+        throw new Error("Stale or invalid local profile capture. Refresh required.");
+      // The original local /token contract, scoped to the configured
+      // standalone Server's loopback port. No health-driven receiver choice.
+      const response=await localServerRequest(settings.receiver.ports,"/token",
+        JSON.stringify(buildTokenPayload(profile)));
+      if(!response)throw new Error("Local M365 Server did not respond.");
+      if(!response.ok)throw new Error(`Local M365 Server rejected profile (HTTP ${response.status}).`);
+      logger.info("Profile delivered to configured local M365 Server");
       await setStorage("lastSyncedAt", new Date().toISOString());
       await patchStorage("syncState", {
         syncedTokenExp: tokenStamp(profile),
@@ -165,6 +123,7 @@ export default defineBackground(() => {
       rejected?: boolean;
       expiresInMinutes?: number | null;
       capturedAt?: string | null;
+      modelDiscovery?:unknown;
     } | null;
   }
 
@@ -175,28 +134,18 @@ export default defineBackground(() => {
     rejected: boolean;
     expiresInMinutes: number | null;
     capturedAt: string | null;
+    modelDiscovery:ObservedModelGroup[];
   } | null> {
     try {
       const settings = await getStorage("settings");
-      for (const port of await effectivePorts(settings.receiver.ports)) {
-        try {
-          const res = await fetchReceiver([port], "/status", { method: "GET" });
-          if (res === null || !res.ok) continue;
-          const body = (await res.json()) as ServerStatus;
-          const p = body.profile ?? null;
-          return {
-            port,
-            configured: p?.configured ?? false,
-            usable: p?.usable ?? false,
-            rejected: p?.rejected ?? false,
-            expiresInMinutes: p?.expiresInMinutes ?? null,
-            capturedAt: p?.capturedAt ?? null,
-          };
-        } catch {
-          // Puerto caído: se prueba el siguiente.
-        }
-      }
-      return null;
+      const res=await localServerRequest(settings.receiver.ports,"/status");
+      if(!res?.ok)return null;
+      const body=(await res.json()) as ServerStatus;
+      const p=body.profile??null;
+      return {port:settings.receiver.ports[0]!,configured:p?.configured??false,
+        usable:p?.usable??false,rejected:p?.rejected??false,
+        expiresInMinutes:p?.expiresInMinutes??null,capturedAt:p?.capturedAt??null,
+        modelDiscovery:currentObservedGroups(p,(await getStorage("currentProfile"))?.capturedAt)};
     } catch {
       return null;
     }
@@ -205,7 +154,7 @@ export default defineBackground(() => {
   async function readHealth(): Promise<Health | null> {
     try {
       const settings = await getStorage("settings");
-      const res = await fetchReceiver(await effectivePorts(settings.receiver.ports), HEALTH_ENDPOINT_PATH, { method: "GET" });
+      const res = await localServerRequest(settings.receiver.ports,"/health");
       if (res === null || !res.ok) return null;
       return (await res.json()) as Health;
     } catch {
@@ -226,15 +175,13 @@ export default defineBackground(() => {
    * que borre también el token que tenía guardado. Si no está escuchando no
    * pasa nada — su token lo borró antes de pedirlo.
    */
-  async function reportSignOutToServer(reservation: Reservation, id: string, report: HardResetReport): Promise<void> {
+  async function reportSignOutToServer(id:string,report:HardResetReport):Promise<void> {
     try {
-      const [receipt] = await postPairedReceivers([reservation.peer],"signout",
-        orderedPayload(reservation,JSON.stringify({id,report})));
-      const status = receipt?.status ?? "unknown";
-      await journal.record(reservation,"signout",status);
-      if (status !== "confirmed") throw new Error("Sign-out not confirmed");
+      const settings=await getStorage("settings");
+      const result=await localServerRequest(settings.receiver.ports,"/signout",JSON.stringify({id,report}));
+      if(!result?.ok)throw new Error("Sign-out not confirmed");
     } catch {
-      const message = "Paired server sign-out unconfirmed. Further credential delivery held until explicit repair/re-pair; no replay.";
+      const message="Local M365 Server sign-out unconfirmed; local browser reset may have completed.";
       report.errors.push(message);
       logger.warn(message);
     }
@@ -260,14 +207,8 @@ export default defineBackground(() => {
     options: { requestId?: string | null; driveTabId?: number | null },
   ) {
     const requestId = options.requestId ?? null;
-    // Reserve a durable revocation intent before any browser-local clearing.
-    // A crash or lost ACK leaves the pair held across service worker restarts.
-    const signout = await journal.reserveSignout(await advanceLocalCaptureCutoff());
-    if (signout.status === "unpaired") {
-      const legacy = await getStorage("pairedReceivers");
-      if (legacy.some(peer=>peer?.pair?.remoteRole === "server"))
-        throw new Error("Legacy server pairing cannot establish ordered sign-out. Explicit repair required.");
-    }
+    // Persist the local freshness barrier before clearing the captured profile.
+    await advanceLocalCaptureCutoff();
     await clearCurrentProfileVerified();
     await setStorage("lastSyncedAt", null);
     await setStorage("hasEverCaptured", false);
@@ -280,11 +221,9 @@ export default defineBackground(() => {
     if (requestId) await setStorage("handledSignOutId", requestId);
 
     const report = await hardResetMicrosoftSession({ driveTabId: options.driveTabId ?? null });
-    // Captures generated during logout are also stale. Persist this second
-    // fence before the paired server can acknowledge sign-out.
-    await journal.advanceCaptureCutoff(await advanceLocalCaptureCutoff());
-    if (signout.status === "ready") await reportSignOutToServer(signout.reservation,requestId ?? crypto.randomUUID(),report);
-    if (signout.status === "held") report.errors.push("Prior server sign-out unresolved. No replay; repair/re-pair required.");
+    // Captures generated during logout are also stale.
+    await advanceLocalCaptureCutoff();
+    await reportSignOutToServer(requestId??crypto.randomUUID(),report);
     return report;
   }
 
@@ -306,47 +245,8 @@ export default defineBackground(() => {
   // auto-renovador falla (una API que falta, un permiso ausente…), el popup y la
   // sincronización tienen que seguir funcionando. Justamente eso es lo que
   // rompía la extensión entera cuando `chrome.alarms` no existía.
-  // Only the extension's own popup, never a content script or arbitrary web
-  // origin, may configure a pairing. Do not echo the secret back to the UI.
-  function requirePairingPopup(sender: chrome.runtime.MessageSender): void {
-    if (sender.id !== ext().runtime.id || sender.url !== ext().runtime.getURL("popup.html"))
-      throw new Error("Explicit server pairing must be configured in the extension popup.");
-  }
-
   registerHandlers({
     PING: () => ({ status: "pong" as const }),
-
-    GET_SERVER_PAIR_STATUS: async (_payload,sender) => {
-      requirePairingPopup(sender);
-      try {
-        const state = await journal.load();
-        if (!state) return {configured:false,held:false};
-        return {configured:true,held:!!state.signout && state.signout.status !== "confirmed",port:state.peer.port};
-      } catch { return {configured:false,held:true}; }
-    },
-
-    PROVISION_SERVER_PAIR: async (payload,sender) => {
-      requirePairingPopup(sender);
-      if (payload?.freshConfirmed !== true || !validServerPeer(payload.peer))
-        throw new Error("Fresh server pairing authorization and valid identity/key required.");
-      return credentialFence.reset(async () => {
-        // Previously provisioned legacy peers cannot be silently reset to v2
-        // counter zero with their existing key.
-        let legacy: unknown;
-        try { legacy = (await ext().storage.local.get("pairedReceivers")).pairedReceivers; }
-        catch { throw new Error("Could not verify prior pairing configuration; no provisioning."); }
-        if (legacy !== undefined && !Array.isArray(legacy))
-          throw new Error("Prior pairing configuration invalid; explicit fresh repair required.");
-        if (Array.isArray(legacy) && legacy.some(peer=>peer?.pair?.keyHex === payload.peer.pair.keyHex))
-          throw new Error("Legacy pairing key cannot be reused. Provision a new server pair.");
-        await journal.provision(payload.peer);
-        // The old peer's sync receipt cannot suppress a normal refresh to
-        // the fresh pair; provisioning itself never transfers credentials.
-        await setStorage("lastSyncedAt",null);
-        await setStorage("syncState",{...EMPTY_SYNC_STATE});
-        return {status:"ok" as const};
-      });
-    },
 
     GET_PROFILE: async () => {
       const profile = await getStorage("currentProfile");
@@ -396,7 +296,7 @@ export default defineBackground(() => {
     PROFILE_UPDATED: async (data: any) => {
       await credentialFence.capture(async () => {
         if (await getStorage("paused")) return;
-        if (!await journal.acceptsCapture(data?.capturedAt,await readCaptureCutoff())) {
+        if (!isFreshCapture(data?.capturedAt,await readCaptureCutoff())) {
           logger.warn("Stale or unverified capture timestamp ignored after session reset.");
           return;
         }
@@ -452,11 +352,10 @@ export default defineBackground(() => {
     },
 
     SETTINGS_CHANGED: async () => {
-      // Ajustes nuevos: si hay perfil guardado se reenvía el POST para que el
-      // backend aplique los settings sin esperar a la siguiente captura.
-      const data = await getStorage("currentProfile");
-      if (buildProfile(data)) {
-        await sendProfileToVSCode(data);
+      const settings=await getStorage("settings");
+      if(settings.receiver.ports.length===1){
+        const data=await getStorage("currentProfile");
+        if(buildProfile(data))await sendProfileToVSCode(data);
       }
       return { status: "ok" as const };
     },
@@ -485,11 +384,17 @@ export default defineBackground(() => {
 
   ext().runtime.onInstalled.addListener((details) => {
     logger.info("Extension installed:", details.reason);
-    if (details.reason === "install") {
-      void setStorage("installedAt", new Date().toISOString());
-    }
-    // Reinstalar o actualizar mata la alarma: hay que rearmarla.
-    void runRefreshCycle().catch(() => {});
+    void (async()=>{
+      if(details.reason==="install")await setStorage("installedAt",new Date().toISOString());
+      if(details.reason==="update"){
+        // Keep currentProfile and account/session intact. Only migrate local
+        // preferences and invalidate the previous receiver's sync indication.
+        await setStorage("settings",await getStorage("settings"));
+        await setStorage("lastSyncedAt",null);
+        await setStorage("syncState",{...EMPTY_SYNC_STATE});
+      }
+      await runRefreshCycle();
+    })().catch(()=>{});
   });
 
   // Al abrir el navegador el service worker despierta aquí: un ciclo inmediato

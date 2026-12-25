@@ -7,7 +7,7 @@ import type { AccountKind } from "@m365copilot/core";
 import { ext } from "./api";
 import type { HardResetReport } from "./hardReset";
 import type { RefreshState, SyncState } from "./storage";
-import type { PairedReceiverEndpoint } from "./receiver";
+import type {ObservedModelGroup} from "./detectedModels";
 
 /** Lo que el popup necesita para explicar en una pantalla qué está pasando. */
 export interface RefreshStatus {
@@ -26,8 +26,6 @@ export interface RefreshStatus {
 export interface MessageMap {
   PING: { request: void; response: { status: "pong"; url?: string } };
   GET_PROFILE: { request: void; response: { profile: any; lastSyncedAt: string | null } };
-  GET_SERVER_PAIR_STATUS: {request:void; response:{configured:boolean;held:boolean;port?:number}};
-  PROVISION_SERVER_PAIR: {request:{peer:PairedReceiverEndpoint;freshConfirmed:true};response:{status:"ok"}};
   CHECK_VSCODE: { request: void; response: { connected: boolean } };
   /**
    * Estado del perfil que tiene el backend local (m365-copilot-server) en su
@@ -43,6 +41,7 @@ export interface MessageMap {
       rejected: boolean;
       expiresInMinutes: number | null;
       capturedAt: string | null;
+      modelDiscovery: ObservedModelGroup[];
     } | null;
   };
   PROFILE_UPDATED: { request: any; response: { status: "ok" } };
