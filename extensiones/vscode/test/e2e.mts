@@ -2965,6 +2965,14 @@ function testAccountLevelErrors() {
   );
   assert.ok(quota instanceof CopilotQuotaExhaustedError);
   assert.equal(quota.window, "week");
+  assert.equal(quota.scope, "model");
+  assert.equal(quota.resetSource,"estimated");
+  const accountExhausted=serviceResultError({value:"OutOfCredits",errorCode:"TotalTurnDailyQuotaExhausted"},"Claude_Opus",now);
+  assert.ok(accountExhausted instanceof CopilotQuotaExhaustedError);
+  assert.equal(accountExhausted.scope,"account");
+  assert.equal(accountExhausted.tone,null,"account-wide exhaustion cannot mark one model unavailable");
+  assert.equal(accountExhausted.window,"day");
+  assert.equal(accountExhausted.resetSource,"estimated");
   assert.equal(quota.resetsAt, Date.UTC(2026, 9, 19));
   assert.ok(
     serviceResultError(
@@ -4007,6 +4015,15 @@ async function testTurnSummary() {
   assert.deepEqual([...invalid.metering], [["ValidZero", 0]]);
   invalid.observe({ throttling: { metering: { ValidZero: { remainingAllowance: -1 } } } });
   assert.equal(invalid.metering.has("ValidZero"), false, "malformed new observation invalidates prior value");
+  const scoped = new TurnSummary();
+  scoped.observe({throttling:{metering:{
+    TotalTurnUsageDaily:{remainingAllowance:0},
+    GPT62SolQueryDaily:{remainingAllowance:7},
+    UnknownProviderKey:{remainingAllowance:42},
+  }}});
+  assert.deepEqual(scoped.quotaObservation(123).accountDaily,0);
+  assert.deepEqual(scoped.quotaObservation(123).modelAllowances,{GPT62SolQueryDaily:7});
+  assert.equal(scoped.quotaObservation(123).observedAt,123);
   const summary = new TurnSummary();
   summary.observe({
     throttling: {

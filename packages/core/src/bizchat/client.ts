@@ -141,7 +141,24 @@ const IDLE_TIMEOUT_MS = 90_000;
  * garbage frame repeating, never idle for more than a second at a time). */
 const MAX_TURN_MS = 5 * 60_000;
 
+export interface QuotaObservation {
+  /** Known provider counters only; missing is unknown, not unlimited or zero. */
+  readonly accountDaily: number | null;
+  readonly modelAllowances: Readonly<Record<string, number>>;
+  readonly scenario: string;
+  readonly observedAt: number;
+}
+const KNOWN_MODEL_ALLOWANCE_KEYS = new Set([
+  "ClaudeOpusQueryDaily", "ClaudeOpusQuery75",
+  "ClaudeSonnet55QueryDaily", "ClaudeSonnet55QueryWeekly",
+  "GPT61SolQueryDaily", "GPT61SolQueryWeekly",
+  "GPT62SolQueryDaily", "GPT62SolQueryWeekly",
+  "GPT63AstraQueryDaily", "GPT63AstraQueryWeekly",
+]);
+
 export interface StreamCallbacks {
+  /** Observed final allowance counters (not quota entitlement or reset proof). */
+  onQuotaObservation?: (observation: QuotaObservation) => void;
   /** Incremental assistant text. */
   onText: (delta: string) => void;
   /** Opt-in authoritative turn text. Replacements include earlier messages in
@@ -445,9 +462,12 @@ export class CopilotQuotaExhaustedError extends CopilotClientError {
   readonly tone: string | null;
   readonly serverMessage: string;
   readonly window: QuotaWindow;
+  readonly scope: "account" | "model" | "unknown";
+  readonly resetSource = "estimated" as const;
   /** When the allowance refills (epoch ms): midnight UTC, the weekly one on Monday. */
   readonly resetsAt: number;
-  constructor(tone: string | null, serverMessage: string, window: QuotaWindow, resetsAt: number) {
+  constructor(tone: string | null, serverMessage: string, window: QuotaWindow, resetsAt: number,
+    scope: "account" | "model" | "unknown" = tone ? "model" : "unknown") {
     super(
       t(
         window === "week" ? "client.error.quotaWeek" : "client.error.quotaDay",
@@ -459,6 +479,7 @@ export class CopilotQuotaExhaustedError extends CopilotClientError {
     this.serverMessage = serverMessage;
     this.window = window;
     this.resetsAt = resetsAt;
+    this.scope = scope;
   }
 }
 
@@ -537,6 +558,8 @@ export function serviceResultError(
     );
   }
   if (result.value === "OutOfCredits") {
+    if (result.errorCode === "TotalTurnDailyQuotaExhausted")
+      return new CopilotQuotaExhaustedError(null, message, "day", quotaResetAt("day", now), "account");
     const window = quotaWindowOf(message);
     return new CopilotQuotaExhaustedError(tone, message, window, quotaResetAt(window, now));
   }
@@ -643,6 +666,16 @@ export class TurnSummary {
         Math.max(score, this.scores.get(component) ?? Number.NEGATIVE_INFINITY),
       );
     }
+  }
+
+  quotaObservation(observedAt = Date.now()): QuotaObservation {
+    const modelAllowances = Object.fromEntries([...this.metering].filter(([key]) => KNOWN_MODEL_ALLOWANCE_KEYS.has(key)));
+    return {
+      accountDaily: this.metering.get("TotalTurnUsageDaily") ?? null,
+      modelAllowances,
+      scenario: /^OfficeWeb[A-Za-z]{0,40}Copilot$/.test(this.scenario) ? this.scenario : "unknown",
+      observedAt,
+    };
   }
 
   /** The one line the trace shows at the end of the turn. */
@@ -1258,6 +1291,7 @@ export async function streamCopilotTurn(options: {
         noteThrottled();
       }
       summary.chars = totalEmittedChars;
+      try { callbacks.onQuotaObservation?.(summary.quotaObservation()); } catch { /* telemetry must not change turn outcome */ }
       debug(scope, `turn summary: ${summary.line()}`, () => summary.toJSON());
       cleanup(!serverEnded);
       // Round-11 C1: no chat invocation ever left on this transport, so no
@@ -1346,6 +1380,7 @@ export async function streamCopilotTurn(options: {
         noteServed();
       }
       summary.chars = totalEmittedChars;
+      try { callbacks.onQuotaObservation?.(summary.quotaObservation()); } catch { /* telemetry must not change turn outcome */ }
       debug(scope, `turn summary: ${summary.line()}`, () => summary.toJSON());
       cleanup(early);
       callbacks.onDone?.();
