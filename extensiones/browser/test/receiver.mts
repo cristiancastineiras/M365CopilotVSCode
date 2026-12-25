@@ -60,6 +60,8 @@ try{
   assert.deepEqual(discovered.map(r=>r.port),[51827,51829]);
   assert.equal(requests.filter(r=>r.method==="POST").length,0);
   const results=await postDiscoveredReceivers(discovered,"/token",payload);
+  const held=await postDiscoveredReceivers(discovered,"/signout","{}",async()=>false);
+  assert.ok(held.every(item=>item.response===null));
   assert.equal(results[0]?.response,null);
   assert.equal(results[1]?.response?.status,200);
   assert.deepEqual(requests.filter(r=>r.method==="POST").map(r=>new URL(r.url).port),["51827","51829"]);

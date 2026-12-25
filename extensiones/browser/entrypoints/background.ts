@@ -12,7 +12,7 @@ import { ext } from "@/utils/api";
 import { registerHandlers } from "@/utils/messaging";
 import {
   EMPTY_REFRESH_STATE,
-  getStorage,
+  getStorage, readCredentialSyncState, readCredentialSettings,
   patchStorage,
   setStorage,
   clearCurrentProfileVerified,
@@ -68,16 +68,16 @@ export default defineBackground(() => {
     const capturedAt=(store as {capturedAt?:unknown} | null)?.capturedAt;
     if (!current || current.accessToken !== profile.accessToken || capturedAt !== currentStore?.capturedAt) return false;
 
-    await patchStorage("syncState", { lastSyncAttemptAt: Date.now() });
+    try { await patchStorage("syncState", { lastSyncAttemptAt: Date.now() }); } catch { return false; }
 
     if (!isTokenUsable(profile)) {
       logger.warn("El token guardado ya caducó: no se envía a VS Code");
-      await patchStorage("syncState", { lastError: TOKEN_EXPIRED_SYNC_ERROR });
+      await patchStorage("syncState", { lastError: TOKEN_EXPIRED_SYNC_ERROR }).catch(()=>undefined);
       return false;
     }
 
     try {
-      const settings = await getStorage("settings");
+      const settings = await readCredentialSettings();
       if (!isFreshCapture(capturedAt,await readCaptureCutoff()))
         throw new Error("Stale or invalid local profile capture. Refresh required.");
       const receivers=await discoverLocalReceivers(settings.receiver.ports);
@@ -85,13 +85,13 @@ export default defineBackground(() => {
       const fingerprint=await profileFingerprint(profile.accessToken);
       const latestStore=await getStorage("currentProfile");
       if(latestStore?.accessToken!==profile.accessToken||latestStore?.capturedAt!==capturedAt)return false;
-      const unknown=uncertainProfileFingerprints(await getStorage("syncState"));
+      const unknown=uncertainProfileFingerprints(await readCredentialSyncState());
       if(!unknown||unknown.length>=128||unknown.includes(fingerprint))
         throw new Error("Prior credential delivery unconfirmed; refresh the token instead of replaying.");
       await patchStorage("syncState",{uncertainTokenFingerprints:[...unknown,fingerprint]});
-      if(!uncertainProfileFingerprints(await getStorage("syncState"))?.includes(fingerprint))
+      if(!uncertainProfileFingerprints(await readCredentialSyncState())?.includes(fingerprint))
         throw new Error("Credential delivery reservation could not be verified.");
-      const replies=await postDiscoveredReceivers(receivers,"/token",JSON.stringify(buildTokenPayload(profile)));
+      const replies=await postDiscoveredReceivers(receivers,"/token",JSON.stringify(buildTokenPayload(profile)),async port=>(await readCredentialSettings()).receiver.ports.includes(port));
       const definitive=replies.every(({response})=>response!==null&&(response.ok||response.status>=400&&response.status<500&&response.status!==408));
       if(definitive)await patchStorage("syncState",{uncertainTokenFingerprints:unknown});
       if(!replies.some(({response})=>response?.ok))throw new Error("No configured receiver confirmed the profile.");
@@ -107,7 +107,7 @@ export default defineBackground(() => {
       logger.warn("Failed to send profile to VS Code (VS Code may not be running):", message);
       // No es un error crítico; VS Code puede no estar ejecutándose. El
       // auto-renovador reintentará en el siguiente latido.
-      await patchStorage("syncState", { lastError: message });
+      await patchStorage("syncState", { lastError: message }).catch(()=>undefined);
       return false;
     }
   }
@@ -194,9 +194,9 @@ export default defineBackground(() => {
    */
   async function reportSignOutToServer(id:string,report:HardResetReport):Promise<void> {
     try {
-      const settings=await getStorage("settings");
+      const settings=await readCredentialSettings();
       const receivers=await discoverLocalReceivers(settings.receiver.ports);
-      const results=await postDiscoveredReceivers(receivers,"/signout",JSON.stringify({id,report}));
+      const results=await postDiscoveredReceivers(receivers,"/signout",JSON.stringify({id,report}),async port=>(await readCredentialSettings()).receiver.ports.includes(port));
       if(!results.length||results.some(result=>!result.response?.ok))throw new Error("Sign-out not confirmed");
     } catch {
       const message="Local M365 Server sign-out unconfirmed; local browser reset may have completed.";
@@ -407,7 +407,7 @@ export default defineBackground(() => {
       if(details.reason==="update"){
         // Keep currentProfile and account/session intact. Only migrate local
         // preferences and invalidate the previous receiver's sync indication.
-        await setStorage("settings",await getStorage("settings"));
+        await setStorage("settings",await readCredentialSettings());
         await setStorage("lastSyncedAt",null);
         await patchStorage("syncState",{syncedTokenExp:null,lastSyncAttemptAt:null,lastError:null});
       }

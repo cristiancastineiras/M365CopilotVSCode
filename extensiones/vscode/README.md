@@ -52,7 +52,7 @@ Personal or Family subscription.
      redirect denial. Use **Configure local receiver ports** in the userscript
      menu to set the loopback candidates (the default includes the usual fallback
      ports); discovery is read-only before sending, and an uncertain write is
-     not automatically replayed. Other managers retain capture and manual copy.
+     not automatically replayed. Unavailable or malformed receipt storage holds delivery. The receipt is a best-effort local fence, not an exactly-once guarantee across independent tabs or processes. Other managers retain capture and manual copy.
    - _Without installing anything (e.g. a managed browser):_ open
      <https://m365.cloud.microsoft/chat/>, open DevTools (F12) → **Network**,
      type `chathub` in the filter, send a message, right-click the request that

@@ -219,8 +219,24 @@ function readJson<V>(key: string, fallback: V): V {
 const readStore = (): CaptureStore => readJson<CaptureStore>(CAPTURE_STORE_KEY, {});
 const readSync = (): SyncState => readJson<SyncState>(SYNC_KEY, EMPTY_SYNC);
 const readUi = (): UiState => readJson<UiState>(UI_KEY, { minimized: false, autoReload: true });
-const writeSync = (patch: Partial<SyncState>) =>
-  GM_setValue(SYNC_KEY, JSON.stringify({ ...readSync(), ...patch }));
+function strictSync():SyncState {
+  const raw=GM_getValue<unknown>(SYNC_KEY,undefined);
+  if(raw===undefined)return {...EMPTY_SYNC};
+  if(typeof raw!=="string")throw new Error("Invalid credential sync state");
+  const parsed=JSON.parse(raw);
+  if(!parsed||typeof parsed!=="object"||Array.isArray(parsed))throw new Error("Invalid credential sync state");
+  const merged={...EMPTY_SYNC,...parsed} as SyncState;
+  if(!uncertainTokens(merged))throw new Error("Invalid credential sync receipt");
+  return merged;
+}
+const writeSync = (patch: Partial<SyncState>):boolean=>{
+  try{
+    const merged={...strictSync(),...patch};
+    if(!uncertainTokens(merged))return false;
+    GM_setValue(SYNC_KEY,JSON.stringify(merged));
+    return JSON.stringify(strictSync().uncertainTokenFingerprints)===JSON.stringify(merged.uncertainTokenFingerprints);
+  }catch{return false;}
+};
 const writeUi = (patch: Partial<UiState>) =>
   GM_setValue(UI_KEY, JSON.stringify({ ...readUi(), ...patch }));
 
@@ -521,23 +537,22 @@ async function syncToVSCode(force = false): Promise<boolean> {
     if(!receiver){writeSync({lastError:"unreachable",vscodeReachable:false,lastSyncAttemptAt:now});return false;}
     const fingerprint=await tokenFingerprint(profile.accessToken);
     if(readStore().accessToken!==profile.accessToken||!stillConfigured(receiver))return false;
-    const blocked=uncertainTokens(readSync());
+    const blocked=uncertainTokens(strictSync());
     if(!blocked||blocked.length>=MAX_UNCERTAIN_TOKENS||blocked.includes(fingerprint))return false;
     // Persist before transport so status 0, timeout, or script recreation
     // cannot automatically resend that same token to this or another port.
-    writeSync({lastSyncAttemptAt:now,uncertainTokenFingerprints:[...blocked,fingerprint]});
-    if(!uncertainTokens(readSync())?.includes(fingerprint))return false;
+    if(!writeSync({lastSyncAttemptAt:now,uncertainTokenFingerprints:[...blocked,fingerprint]}))return false;
+    if(!uncertainTokens(strictSync())?.includes(fingerprint)||!stillConfigured(receiver))return false;
     const status=await postProfile(receiver,JSON.stringify(profile));
-    const latest=uncertainTokens(readSync());
+    const latest=uncertainTokens(strictSync());
     if(!latest)return false;
     // Explicit HTTP outcomes are observable; a missing response is not.
     // Retain ambiguous or redirect outcomes, never replay automatically.
     const definite=status>=200&&status<300||status>=400&&status<500&&status!==408;
     const receipt=definite?latest.filter(value=>value!==fingerprint):latest;
     if(status>=200&&status<300&&stillConfigured(receiver)&&readStore().accessToken===profile.accessToken){
-      writeSync({syncedTokenExp:tokenStamp(store),lastSyncedAt:Date.now(),lastError:null,
+      return writeSync({syncedTokenExp:tokenStamp(store),lastSyncedAt:Date.now(),lastError:null,
         vscodeReachable:true,uncertainTokenFingerprints:receipt});
-      return true;
     }
     writeSync({uncertainTokenFingerprints:receipt,lastError:status?`HTTP ${status}`:"unreachable",
       vscodeReachable:status!==0});

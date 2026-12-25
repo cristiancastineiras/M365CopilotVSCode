@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { DEFAULT_EXTENSION_SETTINGS,sanitizeExtensionSettings } from "../utils/settings.ts";
 import { buildTokenPayload } from "../utils/syncPayload.ts";
 import { currentObservedGroups,observedModelGroups,lastObservedRequestTone } from "../utils/detectedModels.ts";
-import { advanceLocalCaptureCutoff,readCaptureCutoff,isFreshCapture,clearCurrentProfileVerified } from "../utils/storage.ts";
+import { advanceLocalCaptureCutoff,readCaptureCutoff,isFreshCapture,clearCurrentProfileVerified,readCredentialSyncState,readCredentialSettings,patchStorage } from "../utils/storage.ts";
 import type {CopilotProfile} from "@m365copilot/core";
 
 for(const raw of [undefined,null,42,"es",[],{}])assert.deepEqual(sanitizeExtensionSettings(raw),DEFAULT_EXTENSION_SETTINGS);
@@ -43,11 +43,32 @@ console.log("only current successful observed account menu selectors; unknown/fa
 const globals=globalThis as unknown as {chrome?:unknown};
 const originalChrome=globals.chrome;
 let values:Record<string,unknown>={currentProfile:profile};
+let failRead=false;
 globals.chrome={runtime:{id:"synthetic"},storage:{local:{
-  get:async(keys:string|string[])=>Object.fromEntries((Array.isArray(keys)?keys:[keys]).filter(k=>Object.hasOwn(values,k)).map(k=>[k,values[k]])),
+  get:async(keys:string|string[])=>{
+    if(failRead){failRead=false;throw new Error("synthetic read failure");}
+    return Object.fromEntries((Array.isArray(keys)?keys:[keys]).filter(k=>Object.hasOwn(values,k)).map(k=>[k,values[k]]));
+  },
   set:async(next:Record<string,unknown>)=>{values={...values,...next};},
 }}};
 try {
+  const fingerprint="a".repeat(64);
+  values.syncState={uncertainTokenFingerprints:[fingerprint]};
+  failRead=true;
+  await assert.rejects(patchStorage("syncState",{lastError:"transient"}));
+  assert.deepEqual((await readCredentialSyncState()).uncertainTokenFingerprints,[fingerprint]);
+  await patchStorage("syncState",{lastError:"later"});
+  assert.deepEqual((await readCredentialSyncState()).uncertainTokenFingerprints,[fingerprint]);
+  values.syncState={uncertainTokenFingerprints:"invalid"};
+  await assert.rejects(patchStorage("syncState",{lastError:"bad"}));
+  values.settings={receiver:{ports:[51829]}};
+  failRead=true;
+  await assert.rejects(readCredentialSettings());
+  assert.deepEqual((await readCredentialSettings()).receiver.ports,[51829]);
+  values.settings={receiver:{ports:["bad"]}};
+  await assert.rejects(readCredentialSettings());
+  delete values.settings;
+  assert.deepEqual(await readCredentialSettings(),DEFAULT_EXTENSION_SETTINGS);
   assert.equal(await readCaptureCutoff(),0);
   const resetAt=Date.now()-5000;
   assert.equal(await advanceLocalCaptureCutoff(resetAt),resetAt);

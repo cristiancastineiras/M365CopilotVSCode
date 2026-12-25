@@ -72,7 +72,7 @@ function load(
     vscode?: (request: Request) => number | { status: number; body: string; finalUrl?:string };
     configuredPorts?:number[];
     manager?:{scriptHandler:string;version:string};
-    persisted?:Map<string,unknown>;
+    persisted?:Map<string,unknown>; failSyncRead?:()=>boolean;
   } = {},
 ) {
   const gm=options.persisted??new Map<string,unknown>();
@@ -139,7 +139,7 @@ function load(
     setInterval:(fn:()=>void,ms:number)=>{intervals.push({fn,ms});return 0;},
     clearTimeout() {},
     GM_info:options.manager??{scriptHandler:"Tampermonkey",version:"5.6.6242"},
-    GM_getValue: (key: string, fallback: unknown) => (gm.has(key) ? gm.get(key) : fallback),
+    GM_getValue: (key: string, fallback: unknown) => {if(key===SYNC_KEY&&options.failSyncRead?.())throw new Error("synthetic read failure");return gm.has(key) ? gm.get(key) : fallback;},
     GM_setValue: (key: string, value: unknown) => {
       const old = gm.get(key);
       gm.set(key, value);
@@ -476,6 +476,25 @@ async function testRedirectAndUnsupportedManager(){
   assert.equal(redirected.posts().length,1);
   console.log("  ✓ raw delivery requires documented redirect denial and exact final URL");
 }
+async function testStrictSyncStorage(){
+  const hub="wss://substrate.office.com/m365Copilot/Chathub/o@t";
+  const token=jwt(120);
+  const page=load({vscode:request=>request.method==="GET"?200:0});
+  page.openSocket(hub+"?access_token="+token);await settle();
+  assert.equal(page.posts().length,1);
+  const receipt=page.gm.get(SYNC_KEY);
+  let arm=false;
+  const reopened=load({persisted:page.gm,failSyncRead:()=>{if(!arm)return false;arm=false;return true;}});
+  arm=true;reopened.menuHandlers[1]?.();await settle();
+  assert.equal(reopened.posts().length,0);
+  assert.deepEqual(JSON.parse(String(reopened.gm.get(SYNC_KEY))).uncertainTokenFingerprints,JSON.parse(String(receipt)).uncertainTokenFingerprints);
+  reopened.gm.set(SYNC_KEY,"malformed");
+  reopened.menuHandlers[1]?.();await settle();
+  assert.equal(reopened.posts().length,0);
+  assert.equal(reopened.gm.get(SYNC_KEY),"malformed");
+  console.log("  ✓ transient/malformed sync storage never erases uncertain receipt or sends");
+}
+await testStrictSyncStorage();
 await testAmbiguousWriteNoReplay();
 await testRedirectAndUnsupportedManager();
 await testWebSocketCaptureAndSync();

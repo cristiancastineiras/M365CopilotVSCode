@@ -66,10 +66,10 @@ export async function discoverLocalReceivers(ports:readonly number[]):Promise<Lo
 /** Fanout is planned from the read-only discovery result; no alternate
  * credential write is selected in response to a failed/unknown POST. */
 export async function postDiscoveredReceivers(
-  receivers:readonly LocalReceiver[],path:"/token"|"/signout",body:string
+  receivers:readonly LocalReceiver[],path:"/token"|"/signout",body:string,stillConfigured:(port:number)=>Promise<boolean>=async()=>true
 ):Promise<{port:number;response:Response|null}[]>{
   return Promise.all(receivers.map(async receiver=>({port:receiver.port,
-    response:await localServerRequest([receiver.port],path,body)})));
+    response:await (async()=>{try{if(await stillConfigured(receiver.port))return await localServerRequest([receiver.port],path,body);}catch{/* unavailable configuration holds write */}return null;})()})));
 }
 
 /** Wait for in-process captures and delivery before resetting. Does not

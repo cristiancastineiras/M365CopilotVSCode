@@ -863,10 +863,32 @@
 		minimized: false,
 		autoReload: true
 	});
-	const writeSync = (patch) => GM_setValue(SYNC_KEY, JSON.stringify({
-		...readSync(),
-		...patch
-	}));
+	function strictSync() {
+		const raw = GM_getValue(SYNC_KEY, void 0);
+		if (raw === void 0) return { ...EMPTY_SYNC };
+		if (typeof raw !== "string") throw new Error("Invalid credential sync state");
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid credential sync state");
+		const merged = {
+			...EMPTY_SYNC,
+			...parsed
+		};
+		if (!uncertainTokens(merged)) throw new Error("Invalid credential sync receipt");
+		return merged;
+	}
+	const writeSync = (patch) => {
+		try {
+			const merged = {
+				...strictSync(),
+				...patch
+			};
+			if (!uncertainTokens(merged)) return false;
+			GM_setValue(SYNC_KEY, JSON.stringify(merged));
+			return JSON.stringify(strictSync().uncertainTokenFingerprints) === JSON.stringify(merged.uncertainTokenFingerprints);
+		} catch {
+			return false;
+		}
+	};
 	const writeUi = (patch) => GM_setValue(UI_KEY, JSON.stringify({
 		...readUi(),
 		...patch
@@ -1145,27 +1167,24 @@
 			}
 			const fingerprint = await tokenFingerprint(profile.accessToken);
 			if (readStore().accessToken !== profile.accessToken || !stillConfigured(receiver)) return false;
-			const blocked = uncertainTokens(readSync());
+			const blocked = uncertainTokens(strictSync());
 			if (!blocked || blocked.length >= MAX_UNCERTAIN_TOKENS || blocked.includes(fingerprint)) return false;
-			writeSync({
+			if (!writeSync({
 				lastSyncAttemptAt: now,
 				uncertainTokenFingerprints: [...blocked, fingerprint]
-			});
-			if (!uncertainTokens(readSync())?.includes(fingerprint)) return false;
+			})) return false;
+			if (!uncertainTokens(strictSync())?.includes(fingerprint) || !stillConfigured(receiver)) return false;
 			const status = await postProfile(receiver, JSON.stringify(profile));
-			const latest = uncertainTokens(readSync());
+			const latest = uncertainTokens(strictSync());
 			if (!latest) return false;
 			const receipt = status >= 200 && status < 300 || status >= 400 && status < 500 && status !== 408 ? latest.filter((value) => value !== fingerprint) : latest;
-			if (status >= 200 && status < 300 && stillConfigured(receiver) && readStore().accessToken === profile.accessToken) {
-				writeSync({
-					syncedTokenExp: tokenStamp(store),
-					lastSyncedAt: Date.now(),
-					lastError: null,
-					vscodeReachable: true,
-					uncertainTokenFingerprints: receipt
-				});
-				return true;
-			}
+			if (status >= 200 && status < 300 && stillConfigured(receiver) && readStore().accessToken === profile.accessToken) return writeSync({
+				syncedTokenExp: tokenStamp(store),
+				lastSyncedAt: Date.now(),
+				lastError: null,
+				vscodeReachable: true,
+				uncertainTokenFingerprints: receipt
+			});
 			writeSync({
 				uncertainTokenFingerprints: receipt,
 				lastError: status ? `HTTP ${status}` : "unreachable",

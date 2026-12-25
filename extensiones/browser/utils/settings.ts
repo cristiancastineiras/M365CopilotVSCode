@@ -15,3 +15,17 @@ export function sanitizeExtensionSettings(raw:unknown):ExtensionSettings {
   const clean=[...new Set(ports.map(p=>typeof p==="string"&&/^\d+$/.test(p)?Number(p):p).filter(validLocalReceiverPort))].slice(0,MAX_TOKEN_SERVER_PORTS);
   return {receiver:{ports:ports.length===0?[]:clean.length?clean:[...defaults]}};
 }
+/** Credential writes must not broaden a malformed or unavailable configuration. */
+export function strictExtensionSettings(raw:unknown):ExtensionSettings {
+  if(raw===undefined)return sanitizeExtensionSettings(undefined);
+  if(!raw||typeof raw!=="object"||Array.isArray(raw))throw new Error("Invalid receiver configuration");
+  const record=raw as Record<string,unknown>;
+  // Older settings legitimately had no receiver field.
+  if(!Object.hasOwn(record,"receiver"))return sanitizeExtensionSettings(undefined);
+  const receiver=record.receiver;
+  if(!receiver||typeof receiver!=="object"||Array.isArray(receiver))throw new Error("Invalid receiver configuration");
+  const ports=(receiver as {ports?:unknown}).ports;
+  if(!Array.isArray(ports)||ports.length>MAX_TOKEN_SERVER_PORTS||!ports.every(p=>validLocalReceiverPort(typeof p==="string"&&/^\d+$/.test(p)?Number(p):p)))
+    throw new Error("Invalid receiver ports");
+  return sanitizeExtensionSettings(raw);
+}
