@@ -13,6 +13,11 @@ import type { CopilotProfile, TokenClaims } from "./profile";
 import { extractClaims, isEncryptedToken } from "./jwt";
 import { isSydneyToken } from "./token";
 
+/** The BizChat audience — the one Copilot chat uses, as opposed to the generic Substrate one. */
+function hasSydneyAudience(aud: string | undefined): boolean {
+  return typeof aud === "string" && /substrate\.office\.com\/sydney/i.test(aud);
+}
+
 /** Un token de verdad (un JWE envuelve un JWT) no se acerca a esto; algo mayor no es un token. */
 export const MAX_JWT_CHARS = 16 * 1024;
 /** Frames SignalR salientes que se llegan a inspeccionar. */
@@ -84,7 +89,8 @@ export type TokenDiagnosis =
   | "no-claims"
   | "expired"
   | "duplicate"
-  | "older-than-current";
+  | "older-than-current"
+  | "weaker-audience";
 
 /**
  * Diagnostica un token candidato contra el store actual. `accepted` sólo viene
@@ -119,6 +125,13 @@ export function diagnoseToken(
   if (!claims) return { diagnosis: "no-claims" };
   if (!areClaimsUsable(claims, now)) return { diagnosis: "expired" };
   if (current.accessToken === candidate) return { diagnosis: "duplicate" };
+  // A token for the generic Substrate audience (`substrate.office.com`, without
+  // `/sydney`) must not replace one for the BizChat audience
+  // (`substrate.office.com/sydney`): when Copilot Studio or other Microsoft
+  // services are signed in in the same browser profile, the MSAL cache holds
+  // tokens for both, and the renewal may pick up the wrong one (#61).
+  if (hasSydneyAudience(current.claims?.aud) && !hasSydneyAudience(claims.aud))
+    return { diagnosis: "weaker-audience" };
   const currentExp = current.claims?.exp ?? 0;
   if (claims.exp && currentExp && claims.exp < currentExp)
     return { diagnosis: "older-than-current" };

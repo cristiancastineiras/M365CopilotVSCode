@@ -19,6 +19,7 @@ export interface RefreshStatus {
   refreshState: RefreshState;
   syncState: SyncState;
   autoOpenTab: boolean;
+  paused: boolean;
 }
 
 export interface MessageMap {
@@ -35,6 +36,8 @@ export interface MessageMap {
   FORCE_REFRESH: { request: void; response: { action: string; reason: string } };
   /** Permitir o no que la extensión abra una pestaña de M365 por su cuenta. */
   SET_AUTO_OPEN: { request: boolean; response: { autoOpenTab: boolean } };
+  /** Pause or resume all extension activity (capture, renewal, sync). */
+  SET_PAUSED: { request: boolean; response: { paused: boolean } };
   /**
    * Cerrar la sesión de Microsoft entera (cookies, MSAL, almacenamiento) y
    * dejar al usuario en el login. Lo piden tres sitios: el botón del popup

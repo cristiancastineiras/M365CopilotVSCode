@@ -47,6 +47,7 @@ type VSCode = "unknown" | "connected" | "disconnected";
 export default function App() {
   const [profile, setProfile] = useState<ProfileState>(EMPTY);
   const [vscode, setVscode] = useState<VSCode>("unknown");
+  const [paused, setPaused] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [sent, setSent] = useState(false);
@@ -58,6 +59,7 @@ export default function App() {
     try {
       const status = await sendMessage("GET_STATUS", undefined);
       const store = status.profile || {};
+      setPaused(status.paused);
       setProfile({
         hasToken: Boolean(store.accessToken),
         minutesLeft: status.minutesLeft,
@@ -133,6 +135,13 @@ export default function App() {
       setTimeout(() => void refresh(), 3000);
     });
 
+  const togglePause = () =>
+    run(async () => {
+      const { paused: next } = await sendMessage("SET_PAUSED", !paused);
+      setPaused(next);
+      await refresh();
+    });
+
   /**
    * Cierre de sesión completo: borra cookies, caché de MSAL y almacenamiento
    * de las webs de Microsoft, y deja al usuario en el login. No se espera el
@@ -153,15 +162,19 @@ export default function App() {
   const expired = profile.minutesLeft !== null && profile.minutesLeft <= 0;
   const needsUser = profile.refreshAction === "needsUser";
   const rejected = profile.rejected && vscode === "connected" && profile.hasToken && !expired;
-  const hero = rejected
-    ? { title: t("hero.rejected.title"), sub: t("hero.rejected.sub"), busy: false }
-    : deriveHero(profile.hasToken, expired, vscode, needsUser, profile.kind);
-  const artState = connectionState({
-    hasToken: profile.hasToken,
-    expired,
-    vscodeConnected: vscode === "connected",
-    needsUser: needsUser || rejected,
-  });
+  const hero = paused
+    ? { title: t("hero.paused.title"), sub: t("hero.paused.sub"), busy: false }
+    : rejected
+      ? { title: t("hero.rejected.title"), sub: t("hero.rejected.sub"), busy: false }
+      : deriveHero(profile.hasToken, expired, vscode, needsUser, profile.kind);
+  const artState = paused
+    ? "warning"
+    : connectionState({
+        hasToken: profile.hasToken,
+        expired,
+        vscodeConnected: vscode === "connected",
+        needsUser: needsUser || rejected,
+      });
   const token = tokenStatus(profile.hasToken, expired, profile.minutesLeft);
   const vsc = rejected
     ? { tone: "bad" as const, label: t("vscode.rejected") }
@@ -250,6 +263,12 @@ export default function App() {
             </button>
           )}
         </div>
+      </div>
+
+      <div className="actions">
+        <button className="button subtle" disabled={busy} onClick={togglePause}>
+          {t(paused ? "button.resume" : "button.pause")}
+        </button>
       </div>
 
       <div className="actions">

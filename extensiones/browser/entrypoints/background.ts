@@ -228,6 +228,7 @@ export default defineBackground(() => {
         refreshState: await getStorage("refreshState"),
         syncState: await getStorage("syncState"),
         autoOpenTab: await getStorage("autoOpenTab"),
+        paused: await getStorage("paused"),
       };
     },
 
@@ -241,12 +242,19 @@ export default defineBackground(() => {
       return { autoOpenTab: Boolean(enabled) };
     },
 
+    SET_PAUSED: async (paused: boolean) => {
+      await setStorage("paused", Boolean(paused));
+      logger.info(paused ? "Extension paused by user" : "Extension resumed by user");
+      return { paused: Boolean(paused) };
+    },
+
     CHECK_VSCODE: async () => {
       const connected = await isVSCodeReachable();
       return { connected };
     },
 
     PROFILE_UPDATED: async (data: any) => {
+      if (await getStorage("paused")) return { status: "ok" as const };
       const previous = await getStorage("currentProfile");
       if (!supersedesCapture(previous, data)) {
         logger.debug("Un frame publicó una captura que no mejora la guardada; se ignora");

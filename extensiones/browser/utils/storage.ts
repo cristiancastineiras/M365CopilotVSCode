@@ -64,6 +64,11 @@ export interface StorageSchema {
    * que sin esto el latido volvería a cerrar la sesión cada minuto.
    */
   handledSignOutId: string | null;
+  /**
+   * Pauses all extension activity: token capture, renewal, sync and
+   * sign-out polling. The extension stays installed but does nothing (#54).
+   */
+  paused: boolean;
 }
 
 const DEFAULTS: StorageSchema = {
@@ -77,6 +82,7 @@ const DEFAULTS: StorageSchema = {
   hasEverCaptured: false,
   autoOpenTab: true,
   handledSignOutId: null,
+  paused: false,
 };
 
 const isStorageAvailable = (): boolean => Boolean(ext()?.storage?.local);
