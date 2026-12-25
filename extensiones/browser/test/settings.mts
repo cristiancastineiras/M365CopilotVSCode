@@ -42,6 +42,9 @@ assert.equal(currentObservedGroups({configured:true,usable:false,capturedAt:prof
 const menuEvidence={...observation,selectors:["Claude_Opus","Chat"],menus:[
   {index:0,selectors:["Magic","Claude_Opus"]},{index:5,selectors:["Magic","Chat"]},{index:6,selectors:["Magic","Chat"]}]};
 assert.deepEqual(observedModelGroups({included:menuEvidence})[0]?.menus,menuEvidence.menus);
+const namedEvidence={...menuEvidence,menus:menuEvidence.menus.map((entry,i)=>({...entry,experienceName:["Researcher","bizchat-as-gpt-scenario","cwc-as-gpt-scenario"][i]}))};
+assert.deepEqual(observedModelGroups({included:namedEvidence})[0]?.menus,namedEvidence.menus);
+for(const experienceName of ["https://bad.invalid","Bad\nName","a".repeat(121),{}])assert.deepEqual(observedModelGroups({included:{...menuEvidence,menus:menuEvidence.menus.map(entry=>({...entry,experienceName}))}})[0]?.menus,menuEvidence.menus);
 assert.equal(observedModelGroups({included:{...observation,selectors:[],menus:[{index:0,selectors:["Magic"]}]}})[0]?.status,"success");
 assert.equal(observedModelGroups({included:{...menuEvidence,menus:[{index:0,selectors:["Magic"]},{index:0,selectors:["Chat"]}]}}).length,0);
 assert.equal(observedModelGroups({included:{...menuEvidence,menus:[{index:64,selectors:["Magic"]}]}}).length,0);

@@ -5,6 +5,10 @@ const fixture={gptList:[menu(["Magic","Claude_Opus"]),{},{},{},{},menu(["Magic",
 assert.deepEqual(parseModelMenu(fixture)?.map(entry=>entry.tone),["Claude_Opus","Chat","Reasoning","Gpt_62_Chat","Gpt_62_Sol_Reasoning"]);
 assert.deepEqual(parseModelMenu({gptList:[menu([]),menu(["Magic","Claude_Opus"])]})?.map(entry=>entry.tone),["Claude_Opus"]);
 console.log("all returned menus contribute distinct normalized selector IDs");
+const namedMenus={gptList:fixture.gptList.map((entry,index)=>({...entry,name:["Researcher","","","","","bizchat-as-gpt-scenario","cwc-as-gpt-scenario"][index]}))};
+assert.deepEqual(parseModelMenus(namedMenus)?.menus.map(menu=>({index:menu.index,experienceName:(menu as {experienceName?:string}).experienceName})),[{index:0,experienceName:"Researcher"},{index:5,experienceName:"bizchat-as-gpt-scenario"},{index:6,experienceName:"cwc-as-gpt-scenario"}]);
+assert.deepEqual(parseModelMenu(namedMenus),parseModelMenu(fixture));
+for(const name of ["", "https://example.invalid", "a".repeat(121), "Bad\nName", {name:"Researcher"}])assert.deepEqual(parseModelMenus({gptList:[{...menu(["Magic"]),name}]})?.menus,[{index:0,selectors:["Magic"]}]);
 const parsed=parseModelMenus(fixture)!;
 assert.deepEqual(parsed.menus,[
   {index:0,selectors:["Magic","Claude_Opus"]},

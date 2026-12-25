@@ -275,6 +275,8 @@ export function parseCustomModels(setting: unknown): ModelEntry[] {
 export interface ModelMenuGroup {
   /** Original zero-based gptList index, never a model identifier. */
   readonly index:number;
+  /** Native experience name, for diagnostics only; never a routing selector. */
+  readonly experienceName?:string;
   readonly selectors:readonly string[];
 }
 export interface ParsedModelMenu {
@@ -337,7 +339,9 @@ export function parseModelMenus(json:unknown):ParsedModelMenu|null {
     };
     walk(options,"",0);
     if(bounded)return null;
-    menus.push({index,selectors:[...selectors]});
+    const rawName=(gpt as MenuGpt|null)?.name;
+    const experienceName=typeof rawName==="string"&&rawName.trim()===rawName&&/^[A-Za-z0-9][A-Za-z0-9_. -]{0,119}$/.test(rawName)?rawName:undefined;
+    menus.push({index,selectors:[...selectors],...(experienceName?{experienceName}:{})});
   }
   return menus.length?{entries:[...entries.values()].slice(0,MAX_MODELS),menus}:null;
 }
@@ -437,6 +441,7 @@ export function parseSecondaryModelDiscovery(
 }
 
 interface MenuGpt {
+  readonly name?:unknown;
   readonly clientPreferences?: {
     readonly modelSelectorMetadata?: { readonly availableModelSelectionOptions?: unknown };
   };

@@ -8,7 +8,7 @@ export interface ObservedModelGroup {
   observedAt:number;
   selectors:string[];
   /** Original menu indexes; absent only for legacy observations. */
-  menus?: {index:number;selectors:string[]}[];
+  menus?: {index:number;selectors:string[];experienceName?:string}[];
 }
 const SELECTOR=/^[A-Za-z][A-Za-z0-9_.-]{0,95}(?:@paid)?$/;
 const RAW_SELECTOR=/^[A-Za-z][A-Za-z0-9_.-]{1,63}$/;
@@ -38,7 +38,9 @@ export function observedModelGroups(raw:unknown):ObservedModelGroup[] {
           valid=false;break;
         }
         indexes.add(menu.index);total+=menu.selectors.length;
-        found.push({index:menu.index,selectors:[...new Set(menu.selectors as string[])]});
+        const rawName=menu.experienceName;
+        const experienceName=typeof rawName==="string"&&rawName.trim()===rawName&&/^[A-Za-z0-9][A-Za-z0-9_. -]{0,119}$/.test(rawName)?rawName:undefined;
+        found.push({index:menu.index,selectors:[...new Set(menu.selectors as string[])],...(experienceName?{experienceName}:{})});
       }
       if(!valid||total>2048||found.some(menu=>menu.selectors.length>0)!==(status==="success"))continue;
       const ids=new Set(found.flatMap(menu=>menu.selectors).filter(id=>!/^magic$/i.test(id)));

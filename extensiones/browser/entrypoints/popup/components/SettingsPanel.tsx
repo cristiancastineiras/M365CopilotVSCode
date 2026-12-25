@@ -67,7 +67,7 @@ export function SettingsPanel({onClose,kind,modelDiscovery,modelDiscoverySource,
               <span className="label">{t(group.lane==="included"?"detected.included":"detected.paid")}</span>
               <span className="hint">{group.source} · {group.scenario} · {new Date(group.observedAt).toLocaleString()}</span>
               {group.menus?group.menus.map(menu=><div key={menu.index} className="field">
-                <span className="label">{t("detected.menu",menu.index+1)}</span>
+                <span className="label">{menu.experienceName?`${menu.experienceName} (${t("detected.menu",menu.index+1)})`:t("detected.menu",menu.index+1)}</span>
                 {menu.selectors.length>0?<ul>{menu.selectors.map(id=><li key={id}>{/^magic$/i.test(id)?t("detected.auto",id):id}</li>)}</ul>
                   :<span className="hint">{t("detected.status.empty")}</span>}
               </div>):group.selectors.length>0?<ul>{group.selectors.map(id=><li key={id}>{id}</li>)}</ul>
