@@ -1,7 +1,7 @@
 /** Local token receiver clients. The actual companion credential path
  * addresses one explicit loopback receiver and never follows discovery
  * metadata, redirects or alternative ports. */
-import {TOKEN_SERVER_HOST,TOKEN_SERVER_PORT} from "@m365copilot/core";
+import {TOKEN_SERVER_HOST,TOKEN_SERVER_PORT,isTokenServerHealth} from "@m365copilot/core";
 
 /** Historical helpers retained for callers/tests; not used by companion writes. */
 export function receiverBaseUrls(ports:readonly number[]):string[]{
@@ -27,7 +27,10 @@ export function validLocalReceiverPort(value:unknown):value is number {
 }
 const buildPort=Number(import.meta.env?.VITE_M365_LOCAL_RECEIVER_PORT);
 export const LOCAL_SERVER_RECEIVER_PORT=validLocalReceiverPort(buildPort)?buildPort:TOKEN_SERVER_PORT;
-export const LOCAL_SERVER_RECEIVER_HOST=import.meta.env?.VITE_M365_LOCAL_RECEIVER_HOST==="127.0.0.1"?"127.0.0.1":TOKEN_SERVER_HOST;
+const deploymentHost=import.meta.env?.VITE_M365_LOCAL_RECEIVER_HOST==="127.0.0.1"?"127.0.0.1":TOKEN_SERVER_HOST;
+export function localReceiverHost(port:number):string {
+  return port===LOCAL_SERVER_RECEIVER_PORT?deploymentHost:TOKEN_SERVER_HOST;
+}
 
 export async function localServerRequest(
   ports:readonly number[],path:"/token"|"/signout"|"/health"|"/status",body?:string,
@@ -37,12 +40,36 @@ export async function localServerRequest(
   const writing=path==="/token"||path==="/signout";
   if(writing?typeof body!=="string":body!==undefined)return null;
   try{
-    return await fetch(`http://${LOCAL_SERVER_RECEIVER_HOST}:${port}${path}`,{
+    return await fetch(`http://${localReceiverHost(port)}:${port}${path}`,{
       method:writing?"POST":"GET",
       ...(writing?{body,headers:{"Content-Type":"application/json"}}:{}),
       redirect:"error",credentials:"omit",signal:AbortSignal.timeout(10_000),
     });
   }catch{return null;}
+}
+
+/** Read-only discovery over owner-configured loopback candidates only.
+ * A recognized health response is compatibility evidence, not authentication. */
+export interface LocalReceiver {port:number;service:string}
+export async function discoverLocalReceivers(ports:readonly number[]):Promise<LocalReceiver[]>{
+  const candidates=[...new Set(ports.filter(validLocalReceiverPort))].slice(0,8);
+  const found=await Promise.all(candidates.map(async port=>{
+    try{
+      const response=await localServerRequest([port],"/health");
+      const health=response?.ok?await response.json():null;
+      return isTokenServerHealth(health)?{port,service:health.service}:null;
+    }catch{return null;}
+  }));
+  return found.filter((value):value is LocalReceiver=>value!==null);
+}
+
+/** Fanout is planned from the read-only discovery result; no alternate
+ * credential write is selected in response to a failed/unknown POST. */
+export async function postDiscoveredReceivers(
+  receivers:readonly LocalReceiver[],path:"/token"|"/signout",body:string
+):Promise<{port:number;response:Response|null}[]>{
+  return Promise.all(receivers.map(async receiver=>({port:receiver.port,
+    response:await localServerRequest([receiver.port],path,body)})));
 }
 
 /** Wait for in-process captures and delivery before resetting. Does not

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {fetchReceiver,postToAllReceivers,receiverBaseUrls,localServerRequest,CredentialDeliveryFence} from "../utils/receiver.ts";
+import {fetchReceiver,postToAllReceivers,receiverBaseUrls,localServerRequest,CredentialDeliveryFence,discoverLocalReceivers,postDiscoveredReceivers} from "../utils/receiver.ts";
 assert.deepEqual(receiverBaseUrls([51827,51829]),["http://localhost:51827","http://localhost:51829"]);
 const realFetch=globalThis.fetch;
 try{
@@ -48,6 +48,23 @@ try{
   globalThis.fetch=(async()=>{throw new Error("receiver unavailable");}) as typeof fetch;
   assert.equal(await localServerRequest([51829],"/token",payload),null);
   console.log("direct raw credential route uses one explicit loopback, no redirects/fallback");
+  const requests:Array<{url:string;method:string|undefined;body:BodyInit|null|undefined}>=[];
+  globalThis.fetch=(async(url:unknown,init?:RequestInit)=>{
+    requests.push({url:String(url),method:init?.method,body:init?.body});
+    const port=Number(new URL(String(url)).port);
+    if(init?.method==="GET")return new Response(JSON.stringify(port===6000?{status:"ok",service:"foreign"}:{status:"ok",service:"m365-copilot-server"}),{status:200});
+    if(port===51827)throw new Error("unknown delivery");
+    return new Response("{}",{status:200});
+  }) as typeof fetch;
+  const discovered=await discoverLocalReceivers([51827,51829,6000]);
+  assert.deepEqual(discovered.map(r=>r.port),[51827,51829]);
+  assert.equal(requests.filter(r=>r.method==="POST").length,0);
+  const results=await postDiscoveredReceivers(discovered,"/token",payload);
+  assert.equal(results[0]?.response,null);
+  assert.equal(results[1]?.response?.status,200);
+  assert.deepEqual(requests.filter(r=>r.method==="POST").map(r=>new URL(r.url).port),["51827","51829"]);
+  assert.equal(requests.length,5,"two planned writes only; no alternate discovery after ambiguous write");
+  console.log("configured multi-port health discovery and independent planned fanout preserved");
 }finally{globalThis.fetch=realFetch;}
 
 const fence=new CredentialDeliveryFence();

@@ -42,7 +42,8 @@ export const sharedManifest: UserManifest = {
     // Host permission cannot express a port. The companion sends only to
     // one explicitly configured loopback receiver. Deployment builds may
     // choose literal IPv4 loopback to match a standalone receiver's bind.
-    process.env.VITE_M365_LOCAL_RECEIVER_HOST==="127.0.0.1"?"http://127.0.0.1/*":"http://localhost/*",
+    "http://localhost/*",
+    ...(process.env.VITE_M365_LOCAL_RECEIVER_HOST==="127.0.0.1"?["http://127.0.0.1/*"]:[]),
     // La API `cookies` exige permiso sobre la URL de cada cookie que se lee o
     // se borra, y `browsingData` sobre cada origen: la lista sale de
     // signOut.ts en @m365copilot/core, que es la única fuente de verdad de

@@ -8,12 +8,14 @@ import type {CopilotProfile} from "@m365copilot/core";
 for(const raw of [undefined,null,42,"es",[],{}])assert.deepEqual(sanitizeExtensionSettings(raw),DEFAULT_EXTENSION_SETTINGS);
 const old={language:"es",editor:{model:"Claude_Opus"},chat:{maxDurationMinutes:99},
   models:{custom:["Legacy"]},debug:{deep:true},notifications:{tokenExpiry:false},receiver:{ports:[51827,51829]}};
-assert.deepEqual(sanitizeExtensionSettings(old),{receiver:{ports:[51827]}});
-assert.deepEqual(sanitizeExtensionSettings({receiver:{ports:[51829,"51827",51829]}}),{receiver:{ports:[51827]}});
+assert.deepEqual(sanitizeExtensionSettings(old),{receiver:{ports:[51827,51829]}});
+assert.deepEqual(sanitizeExtensionSettings({receiver:{ports:[51829,"51827",51829]}}),{receiver:{ports:[51829,51827]}});
 assert.deepEqual(sanitizeExtensionSettings({receiver:{ports:[51829]}}),{receiver:{ports:[51829]}});
+assert.deepEqual(sanitizeExtensionSettings({receiver:{ports:[51827]}}),{receiver:{ports:[51827]}});
 assert.deepEqual(sanitizeExtensionSettings({receiver:{ports:[]}}),{receiver:{ports:[]}});
-assert.deepEqual(sanitizeExtensionSettings({receiver:{ports:[80,70000,"invalid"]}}),{receiver:{ports:[]}});
-console.log("single receiver preference migration and no inference settings");
+assert.deepEqual(sanitizeExtensionSettings({receiver:{ports:[80,70000,"invalid"]}}),DEFAULT_EXTENSION_SETTINGS);
+assert.equal(sanitizeExtensionSettings({receiver:{ports:Array.from({length:12},(_,i)=>20000+i)}}).receiver.ports.length,8);
+console.log("preserved multiple configured receiver ports and no inference settings");
 
 const profile:CopilotProfile={version:1,accessToken:"synthetic",endpoint:null,origin:"https://m365.cloud.microsoft",
   userAgent:"test",invocationTemplate:{tone:"Claude_Opus"},invocationType:4,claims:null,capturedAt:"2026-01-01T00:00:00.000Z"};

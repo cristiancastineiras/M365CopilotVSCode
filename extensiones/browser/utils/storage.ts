@@ -30,6 +30,8 @@ export interface SyncState {
   syncedTokenExp: number | null;
   lastSyncAttemptAt: number | null;
   lastError: string | null;
+  /** Local receipts prevent replay after uncertain raw delivery. */
+  uncertainTokenFingerprints?:string[];
 }
 
 export const EMPTY_REFRESH_STATE: RefreshState = {
@@ -45,6 +47,7 @@ export const EMPTY_SYNC_STATE: SyncState = {
   syncedTokenExp: null,
   lastSyncAttemptAt: null,
   lastError: null,
+  uncertainTokenFingerprints:[],
 };
 
 export interface StorageSchema {
@@ -107,6 +110,14 @@ export async function readCaptureCutoff(): Promise<number> {
   } catch { throw new Error("Capture freshness state unavailable. Credential delivery held."); }
 }
 /** Capture freshness only; not account or receiver identity proof. */
+export async function profileFingerprint(token:string):Promise<string>{
+  const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(token));
+  return [...new Uint8Array(bytes)].map(v=>v.toString(16).padStart(2,"0")).join("");
+}
+export function uncertainProfileFingerprints(sync:SyncState):string[]|null {
+  const entries=sync.uncertainTokenFingerprints??[];
+  return Array.isArray(entries)&&entries.length<=128&&entries.every(v=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v))?entries:null;
+}
 export function isFreshCapture(capturedAt:unknown,cutoff:number,now=Date.now()):boolean {
   if(typeof capturedAt!=="string"||!Number.isSafeInteger(cutoff)||cutoff<0)return false;
   const captured=Date.parse(capturedAt);

@@ -7,12 +7,11 @@ import {
   tokenStamp,
   type CopilotProfile,
 } from "@m365copilot/core";
-import { CredentialDeliveryFence, localServerRequest } from "@/utils/receiver";
+import {CredentialDeliveryFence,localServerRequest,discoverLocalReceivers,postDiscoveredReceivers} from "@/utils/receiver";
 import { ext } from "@/utils/api";
 import { registerHandlers } from "@/utils/messaging";
 import {
   EMPTY_REFRESH_STATE,
-  EMPTY_SYNC_STATE,
   getStorage,
   patchStorage,
   setStorage,
@@ -20,6 +19,8 @@ import {
   readCaptureCutoff,
   advanceLocalCaptureCutoff,
   isFreshCapture,
+  profileFingerprint,
+  uncertainProfileFingerprints,
 } from "@/utils/storage";
 import { hardResetMicrosoftSession, type HardResetReport } from "@/utils/hardReset";
 
@@ -79,13 +80,22 @@ export default defineBackground(() => {
       const settings = await getStorage("settings");
       if (!isFreshCapture(capturedAt,await readCaptureCutoff()))
         throw new Error("Stale or invalid local profile capture. Refresh required.");
-      // The original local /token contract, scoped to the configured
-      // standalone Server's loopback port. No health-driven receiver choice.
-      const response=await localServerRequest(settings.receiver.ports,"/token",
-        JSON.stringify(buildTokenPayload(profile)));
-      if(!response)throw new Error("Local M365 Server did not respond.");
-      if(!response.ok)throw new Error(`Local M365 Server rejected profile (HTTP ${response.status}).`);
-      logger.info("Profile delivered to configured local M365 Server");
+      const receivers=await discoverLocalReceivers(settings.receiver.ports);
+      if(!receivers.length)throw new Error("No configured local receiver responded to health discovery.");
+      const fingerprint=await profileFingerprint(profile.accessToken);
+      const latestStore=await getStorage("currentProfile");
+      if(latestStore?.accessToken!==profile.accessToken||latestStore?.capturedAt!==capturedAt)return false;
+      const unknown=uncertainProfileFingerprints(await getStorage("syncState"));
+      if(!unknown||unknown.length>=128||unknown.includes(fingerprint))
+        throw new Error("Prior credential delivery unconfirmed; refresh the token instead of replaying.");
+      await patchStorage("syncState",{uncertainTokenFingerprints:[...unknown,fingerprint]});
+      if(!uncertainProfileFingerprints(await getStorage("syncState"))?.includes(fingerprint))
+        throw new Error("Credential delivery reservation could not be verified.");
+      const replies=await postDiscoveredReceivers(receivers,"/token",JSON.stringify(buildTokenPayload(profile)));
+      const definitive=replies.every(({response})=>response!==null&&(response.ok||response.status>=400&&response.status<500&&response.status!==408));
+      if(definitive)await patchStorage("syncState",{uncertainTokenFingerprints:unknown});
+      if(!replies.some(({response})=>response?.ok))throw new Error("No configured receiver confirmed the profile.");
+      logger.info("Profile delivered to configured local receiver(s)");
       await setStorage("lastSyncedAt", new Date().toISOString());
       await patchStorage("syncState", {
         syncedTokenExp: tokenStamp(profile),
@@ -138,14 +148,22 @@ export default defineBackground(() => {
   } | null> {
     try {
       const settings = await getStorage("settings");
-      const res=await localServerRequest(settings.receiver.ports,"/status");
-      if(!res?.ok)return null;
-      const body=(await res.json()) as ServerStatus;
-      const p=body.profile??null;
-      return {port:settings.receiver.ports[0]!,configured:p?.configured??false,
-        usable:p?.usable??false,rejected:p?.rejected??false,
-        expiresInMinutes:p?.expiresInMinutes??null,capturedAt:p?.capturedAt??null,
-        modelDiscovery:currentObservedGroups(p,(await getStorage("currentProfile"))?.capturedAt)};
+      const receivers=await discoverLocalReceivers(settings.receiver.ports);
+      // Prefer the standalone Server's observed menu when present, without
+      // confusing a successful VS Code health check with a model catalog.
+      for(const receiver of receivers.sort((a,b)=>Number(b.service==="m365-copilot-server")-Number(a.service==="m365-copilot-server"))){
+        try{
+          const res=await localServerRequest([receiver.port],"/status");
+          if(!res?.ok)continue;
+          const body=(await res.json()) as ServerStatus;
+          const p=body.profile??null;
+          return {port:receiver.port,configured:p?.configured??false,
+            usable:p?.usable??false,rejected:p?.rejected??false,
+            expiresInMinutes:p?.expiresInMinutes??null,capturedAt:p?.capturedAt??null,
+            modelDiscovery:currentObservedGroups(p,(await getStorage("currentProfile"))?.capturedAt)};
+        }catch{/* next explicitly configured status source */}
+      }
+      return null;
     } catch {
       return null;
     }
@@ -154,9 +172,8 @@ export default defineBackground(() => {
   async function readHealth(): Promise<Health | null> {
     try {
       const settings = await getStorage("settings");
-      const res = await localServerRequest(settings.receiver.ports,"/health");
-      if (res === null || !res.ok) return null;
-      return (await res.json()) as Health;
+      const receivers=await discoverLocalReceivers(settings.receiver.ports);
+      return receivers.length?{status:"ok"}:null;
     } catch {
       return null;
     }
@@ -178,8 +195,9 @@ export default defineBackground(() => {
   async function reportSignOutToServer(id:string,report:HardResetReport):Promise<void> {
     try {
       const settings=await getStorage("settings");
-      const result=await localServerRequest(settings.receiver.ports,"/signout",JSON.stringify({id,report}));
-      if(!result?.ok)throw new Error("Sign-out not confirmed");
+      const receivers=await discoverLocalReceivers(settings.receiver.ports);
+      const results=await postDiscoveredReceivers(receivers,"/signout",JSON.stringify({id,report}));
+      if(!results.length||results.some(result=>!result.response?.ok))throw new Error("Sign-out not confirmed");
     } catch {
       const message="Local M365 Server sign-out unconfirmed; local browser reset may have completed.";
       report.errors.push(message);
@@ -217,7 +235,7 @@ export default defineBackground(() => {
       lastAction: "needsUser",
       lastReason: "sesión cerrada a petición",
     });
-    await setStorage("syncState", { ...EMPTY_SYNC_STATE });
+    await patchStorage("syncState",{syncedTokenExp:null,lastSyncAttemptAt:null,lastError:null});
     if (requestId) await setStorage("handledSignOutId", requestId);
 
     const report = await hardResetMicrosoftSession({ driveTabId: options.driveTabId ?? null });
@@ -353,7 +371,7 @@ export default defineBackground(() => {
 
     SETTINGS_CHANGED: async () => {
       const settings=await getStorage("settings");
-      if(settings.receiver.ports.length===1){
+      if(settings.receiver.ports.length>0){
         const data=await getStorage("currentProfile");
         if(buildProfile(data))await sendProfileToVSCode(data);
       }
@@ -391,7 +409,7 @@ export default defineBackground(() => {
         // preferences and invalidate the previous receiver's sync indication.
         await setStorage("settings",await getStorage("settings"));
         await setStorage("lastSyncedAt",null);
-        await setStorage("syncState",{...EMPTY_SYNC_STATE});
+        await patchStorage("syncState",{syncedTokenExp:null,lastSyncAttemptAt:null,lastError:null});
       }
       await runRefreshCycle();
     })().catch(()=>{});

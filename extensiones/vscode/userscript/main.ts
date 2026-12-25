@@ -22,7 +22,10 @@ import {
   M365_CHAT_URL,
   SCAN_MISSING_MS,
   TOKEN_ENDPOINT_PATH,
-  TokenServerLocator,
+  TOKEN_SERVER_PORTS,
+  sanitizeTokenServerPorts,
+  tokenServerUrl,
+  isTokenServerHealth,
   acceptToken,
   accountKind,
   connectionArtSvg,
@@ -45,6 +48,8 @@ import {
 
 const SYNC_KEY = "m365copilot.sync.v1";
 const UI_KEY = "m365copilot.ui.v1";
+const RECEIVER_PORT_KEY="m365copilot.receiverPorts.v1";
+const MAX_UNCERTAIN_TOKENS=128;
 const HEALTH_EVERY_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 4_000;
 /** Reload a hidden tab whose token expired at most this often (shared by all tabs). */
@@ -61,6 +66,8 @@ interface SyncState {
   /** null until the first health check answers. */
   vscodeReachable: boolean | null;
   lastReloadAt: number | null;
+  /** Local at-most-once reservations for uncertain raw delivery; no peer key. */
+  uncertainTokenFingerprints:string[];
 }
 
 interface UiState {
@@ -75,6 +82,7 @@ const EMPTY_SYNC: SyncState = {
   lastError: null,
   vscodeReachable: null,
   lastReloadAt: null,
+  uncertainTokenFingerprints:[],
 };
 
 const PAGE: Window & typeof globalThis =
@@ -134,6 +142,7 @@ const TEXTS = {
     renew: "Reload to renew",
     menuShow: "Show panel",
     menuSend: "Send token to VS Code now",
+    menuReceiver:"Configure local receiver ports",
     menuAutoReloadOn: "Auto-renew: reload this tab when hidden and expired — currently ON",
     menuAutoReloadOff: "Auto-renew: reload this tab when hidden and expired — currently OFF",
     openM365: "Open M365 Copilot",
@@ -181,6 +190,7 @@ const TEXTS = {
     renew: "Recargar para renovar",
     menuShow: "Mostrar el panel",
     menuSend: "Enviar el token a VS Code ahora",
+    menuReceiver:"Configurar puertos del receptor local",
     menuAutoReloadOn: "Auto-renovar: recargar esta pestaña oculta si caduca — ahora ACTIVADO",
     menuAutoReloadOff: "Auto-renovar: recargar esta pestaña oculta si caduca — ahora DESACTIVADO",
     openM365: "Abrir M365 Copilot",
@@ -385,52 +395,82 @@ interface Reply {
 
 const NO_REPLY: Reply = { status: 0, text: "" };
 
-function request(method: "GET" | "POST", url: string, body?: string): Promise<Reply> {
-  return new Promise((resolve) => {
-    try {
-      GM_xmlhttpRequest({
-        method,
-        url,
-        headers: body ? { "Content-Type": "application/json" } : undefined,
-        data: body,
-        timeout: REQUEST_TIMEOUT_MS,
-        onload: (response) =>
-          resolve({ status: response.status, text: response.responseText ?? "" }),
-        onerror: () => resolve(NO_REPLY),
-        ontimeout: () => resolve(NO_REPLY),
+/** Tampermonkey documents redirect:error from build 6180. Unsupported or
+ * unverifiable managers retain capture/copy but never auto-send a raw token.
+ * https://www.tampermonkey.net/documentation.php?q=GM_xmlhttpRequest */
+function supportsRedirectDenial():boolean {
+  if(typeof GM_info==="undefined"||GM_info.scriptHandler!=="Tampermonkey")return false;
+  const match=/^[0-9]+\.[0-9]+\.([0-9]+)$/.exec(GM_info.version);
+  return !!match&&Number(match[1])>=6180;
+}
+function configuredReceiverPorts():number[] {
+  try{
+    const ports=GM_getValue<unknown>(RECEIVER_PORT_KEY,[...TOKEN_SERVER_PORTS]);
+    if(!Array.isArray(ports)||!ports.length||!ports.every(v=>typeof v==="number"&&Number.isInteger(v)&&v>=1024&&v<=65535))return [];
+    return sanitizeTokenServerPorts(ports);
+  }catch{return [];}
+}
+function stillConfigured(url:string):boolean{
+  return configuredReceiverPorts().some(port=>tokenServerUrl(port)===url);
+}
+/** Read-only health checks across configured fallback candidates, before
+ * the one credential POST. A health reply is compatibility, not identity. */
+async function discoverReceiverUrl():Promise<string|null>{
+  for(const port of configuredReceiverPorts()){
+    const url=tokenServerUrl(port);
+    const reply=await request("GET",`${url}${HEALTH_ENDPOINT_PATH}`);
+    try{if(reply.status>=200&&reply.status<300&&isTokenServerHealth(JSON.parse(reply.text)))return url;}catch{/* next configured candidate */}
+  }
+  return null;
+}
+function request(method:"GET"|"POST",url:string,body?:string):Promise<Reply>{
+  // Do not originate a credential-bearing request unless this GM runtime
+  // documents redirect denial. Never transfer through a different URL.
+  if(method==="POST"&&!supportsRedirectDenial())return Promise.resolve(NO_REPLY);
+  return new Promise(resolve=>{
+    let settled=false;
+    let handle:{abort?:()=>void}|undefined;
+    const finish=(reply:Reply)=>{
+      if(settled)return;
+      settled=true;
+      clearTimeout(watchdog);
+      resolve(reply);
+    };
+    const watchdog=setTimeout(()=>{
+      finish(NO_REPLY);
+      try{handle?.abort?.();}catch{/* already closed */}
+    },REQUEST_TIMEOUT_MS);
+    try{
+      handle=GM_xmlhttpRequest({
+        method,url,headers:body?{"Content-Type":"application/json"}:undefined,data:body,
+        timeout:REQUEST_TIMEOUT_MS,redirect:"error",anonymous:true,
+        onload:response=>{
+          try{
+            if(!response.finalUrl||new URL(response.finalUrl).href!==new URL(url).href){
+              finish(NO_REPLY);return;
+            }
+            finish({status:response.status,text:response.responseText??""});
+          }catch{finish(NO_REPLY);}
+        },
+        onerror:()=>finish(NO_REPLY),ontimeout:()=>finish(NO_REPLY),onabort:()=>finish(NO_REPLY),
       });
-    } catch {
-      resolve(NO_REPLY);
-    }
+    }catch{finish(NO_REPLY);}
   });
 }
 
-/**
- * Where VS Code listens. Not always the usual port: when that one is reserved
- * on the machine (Hyper-V, WSL2 or Docker on Windows) the server opens a
- * fallback one, and `/health` on each candidate says which.
- */
-const server = new TokenServerLocator(async (baseUrl) => {
-  const reply = await request("GET", `${baseUrl}${HEALTH_ENDPOINT_PATH}`);
-  if (reply.status < 200 || reply.status >= 300) return null;
-  try {
-    return JSON.parse(reply.text) as unknown;
-  } catch {
-    return null;
-  }
-});
-
-/**
- * Posts the profile to VS Code. When nobody answers at the known port, looks
- * for the server on the others and posts there; the token only goes to a
- * fallback port that identified itself as VS Code.
- */
-async function postProfile(body: string): Promise<number> {
-  const first = await request("POST", `${server.url}${TOKEN_ENDPOINT_PATH}`, body);
-  if (first.status !== 0) return first.status;
-  const tried = server.port;
-  if (!(await server.locate()) || server.port === tried) return 0;
-  return (await request("POST", `${server.url}${TOKEN_ENDPOINT_PATH}`, body)).status;
+/** One owner-configured localhost receiver only; health never selects a
+ * different port and status 0 must not trigger a second POST. */
+async function postProfile(url:string,body:string):Promise<number>{
+  return (await request("POST",`${url}${TOKEN_ENDPOINT_PATH}`,body)).status;
+}
+async function tokenFingerprint(token:string):Promise<string>{
+  const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(token));
+  return [...new Uint8Array(digest)].map(byte=>byte.toString(16).padStart(2,"0")).join("");
+}
+function uncertainTokens(sync:SyncState):string[]|null{
+  const entries=sync.uncertainTokenFingerprints;
+  return Array.isArray(entries)&&entries.length<=MAX_UNCERTAIN_TOKENS&&
+    entries.every(v=>typeof v==="string"&&/^[a-f0-9]{64}$/.test(v))?entries:null;
 }
 
 let syncing = false;
@@ -471,33 +511,47 @@ async function syncToVSCode(force = false): Promise<boolean> {
     return false;
   }
 
-  syncing = true;
-  writeSync({ lastSyncAttemptAt: now });
-  try {
-    const status = await postProfile(JSON.stringify(profile));
-    if (status >= 200 && status < 300) {
-      writeSync({
-        syncedTokenExp: tokenStamp(store),
-        lastSyncedAt: Date.now(),
-        lastError: null,
-        vscodeReachable: true,
-      });
+  if(!supportsRedirectDenial()){
+    writeSync({lastError:"local secure redirect protection unavailable",vscodeReachable:false});
+    return false;
+  }
+  syncing=true;
+  try{
+    const receiver=await discoverReceiverUrl();
+    if(!receiver){writeSync({lastError:"unreachable",vscodeReachable:false,lastSyncAttemptAt:now});return false;}
+    const fingerprint=await tokenFingerprint(profile.accessToken);
+    if(readStore().accessToken!==profile.accessToken||!stillConfigured(receiver))return false;
+    const blocked=uncertainTokens(readSync());
+    if(!blocked||blocked.length>=MAX_UNCERTAIN_TOKENS||blocked.includes(fingerprint))return false;
+    // Persist before transport so status 0, timeout, or script recreation
+    // cannot automatically resend that same token to this or another port.
+    writeSync({lastSyncAttemptAt:now,uncertainTokenFingerprints:[...blocked,fingerprint]});
+    if(!uncertainTokens(readSync())?.includes(fingerprint))return false;
+    const status=await postProfile(receiver,JSON.stringify(profile));
+    const latest=uncertainTokens(readSync());
+    if(!latest)return false;
+    // Explicit HTTP outcomes are observable; a missing response is not.
+    // Retain ambiguous or redirect outcomes, never replay automatically.
+    const definite=status>=200&&status<300||status>=400&&status<500&&status!==408;
+    const receipt=definite?latest.filter(value=>value!==fingerprint):latest;
+    if(status>=200&&status<300&&stillConfigured(receiver)&&readStore().accessToken===profile.accessToken){
+      writeSync({syncedTokenExp:tokenStamp(store),lastSyncedAt:Date.now(),lastError:null,
+        vscodeReachable:true,uncertainTokenFingerprints:receipt});
       return true;
     }
-    writeSync({
-      lastError: status ? `HTTP ${status}` : "unreachable",
-      vscodeReachable: status !== 0,
-    });
+    writeSync({uncertainTokenFingerprints:receipt,lastError:status?`HTTP ${status}`:"unreachable",
+      vscodeReachable:status!==0});
     return false;
-  } finally {
-    syncing = false;
-  }
+  }catch{
+    writeSync({lastError:"unreachable",vscodeReachable:false});
+    return false;
+  }finally{syncing=false;}
 }
 
-async function checkHealth(): Promise<void> {
-  const reachable = (await server.locate()) !== null;
-  if (readSync().vscodeReachable !== reachable) writeSync({ vscodeReachable: reachable });
-  if (reachable) await syncToVSCode();
+async function checkHealth():Promise<void>{
+  const reachable=(await discoverReceiverUrl())!==null;
+  if(readSync().vscodeReachable!==reachable)writeSync({vscodeReachable:reachable});
+  if(reachable)await syncToVSCode();
 }
 
 // ------------------------------------------------------------------ renewal
@@ -805,6 +859,14 @@ function registerMenu(): void {
   try {
     GM_registerMenuCommand(T.menuShow, () => writeUi({ minimized: false }));
     GM_registerMenuCommand(T.menuSend, () => void syncToVSCode(true));
+    GM_registerMenuCommand(T.menuReceiver,()=>{
+      const input=window.prompt(T.menuReceiver,configuredReceiverPorts().join(", "));
+      if(input===null)return;
+      const ports=input.split(",").map(value=>value.trim()).filter(Boolean).map(Number);
+      if(!ports.every(port=>Number.isInteger(port)&&port>=1024&&port<=65535))return;
+      GM_setValue(RECEIVER_PORT_KEY,ports.length?sanitizeTokenServerPorts(ports):[]);
+      writeSync({syncedTokenExp:null,lastSyncAttemptAt:null,lastSyncedAt:null,lastError:null,vscodeReachable:null});
+    });
     GM_registerMenuCommand(readUi().autoReload ? T.menuAutoReloadOn : T.menuAutoReloadOff, () =>
       writeUi({ autoReload: !readUi().autoReload }),
     );

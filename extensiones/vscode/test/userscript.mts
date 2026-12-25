@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import {webcrypto} from "node:crypto";
 
 const SCRIPT = readFileSync(new URL("../m365copilot-token.user.js", import.meta.url), "utf8");
 const CAPTURE_KEY = "m365copilot.capture.v1";
@@ -48,6 +49,8 @@ interface Request {
   method: string;
   url: string;
   data?: string;
+  redirect?:string;
+  anonymous?:boolean;
 }
 
 /** What VS Code's local server answers on `/health`. */
@@ -66,14 +69,20 @@ function load(
   options: {
     top?: boolean;
     localStorage?: Record<string, string>;
-    vscode?: (request: Request) => number | { status: number; body: string };
+    vscode?: (request: Request) => number | { status: number; body: string; finalUrl?:string };
+    configuredPorts?:number[];
+    manager?:{scriptHandler:string;version:string};
+    persisted?:Map<string,unknown>;
   } = {},
 ) {
-  const gm = new Map<string, unknown>();
+  const gm=options.persisted??new Map<string,unknown>();
+  if(options.configuredPorts)gm.set("m365copilot.receiverPorts.v1",options.configuredPorts);
   const listeners = new Map<string, ((...args: unknown[]) => void)[]>();
   const requests: Request[] = [];
   const timers: { fn: () => void; ms: number }[] = [];
-  const menus: string[] = [];
+  const menus:string[]=[];
+  const menuHandlers:Array<()=>void>=[];
+  const intervals:Array<{fn:()=>void;ms:number}>=[];
   const answer = options.vscode ?? (() => 200);
 
   class FakeSocket {
@@ -121,12 +130,15 @@ function load(
     navigator: { language: "en-US", userAgent: "Test UA" },
     URL,
     TextDecoder,
+    TextEncoder,
+    crypto:webcrypto,
     atob,
     Headers,
     Request: globalThis.Request,
     setTimeout: (fn: () => void, ms: number) => timers.push({ fn, ms }),
-    setInterval: () => 0,
+    setInterval:(fn:()=>void,ms:number)=>{intervals.push({fn,ms});return 0;},
     clearTimeout() {},
+    GM_info:options.manager??{scriptHandler:"Tampermonkey",version:"5.6.6242"},
     GM_getValue: (key: string, fallback: unknown) => (gm.has(key) ? gm.get(key) : fallback),
     GM_setValue: (key: string, value: unknown) => {
       const old = gm.get(key);
@@ -138,17 +150,17 @@ function load(
       return 1;
     },
     GM_setClipboard() {},
-    GM_registerMenuCommand: (caption: string) => menus.push(caption),
+    GM_registerMenuCommand:(caption:string,fn:()=>void)=>{menus.push(caption);menuHandlers.push(fn);},
     GM_xmlhttpRequest: (
       details: Request & { onload: (r: unknown) => void; onerror: (r: unknown) => void },
     ) => {
-      requests.push({ method: details.method, url: details.url, data: details.data });
+      requests.push({method:details.method,url:details.url,data:details.data,redirect:details.redirect,anonymous:details.anonymous});
       const reply = answer(details);
       const status = typeof reply === "number" ? reply : reply.status;
       const healthy = details.url.endsWith("/health") && status >= 200 && status < 300;
       const responseText = typeof reply === "number" ? (healthy ? HEALTH : "") : reply.body;
       queueMicrotask(() =>
-        status ? details.onload({ status, responseText }) : details.onerror({}),
+        status?details.onload({status,responseText,finalUrl:typeof reply==="number"?details.url:reply.finalUrl??details.url}):details.onerror({}),
       );
     },
   };
@@ -163,7 +175,7 @@ function load(
     window,
     requests,
     timers,
-    menus,
+    menus,intervals,menuHandlers,gm,
     capture: () => read(CAPTURE_KEY),
     sync: () => read(SYNC_KEY),
     posts: () => requests.filter((request) => request.method === "POST"),
@@ -311,7 +323,7 @@ async function testFramesAndMenu() {
   assert.ok(
     top.requests.some((request) => request.method === "GET" && request.url.endsWith("/health")),
   );
-  assert.equal(top.menus.length, 4);
+  assert.equal(top.menus.length,5);
   console.log(
     "  ✓ iframes capturan sin hablar con VS Code; el marco principal comprueba la conexión y registra el menú",
   );
@@ -384,24 +396,20 @@ async function testVsCodeRejectsTheToken() {
  * and from then on it goes straight there.
  */
 async function testVsCodeOnAFallbackPort() {
-  const page = load({ vscode: (request) => (request.url.includes(":41827/") ? 200 : 0) });
-  const hub = "wss://substrate.office.com/m365Copilot/Chathub/o@t";
+  const page=load({configuredPorts:[51827,41827],vscode:request=>request.url.includes(":41827/")?200:0});
+  const hub="wss://substrate.office.com/m365Copilot/Chathub/o@t";
   page.openSocket(`${hub}?access_token=${jwt(60)}`);
   await settle();
-  assert.deepEqual(
-    page.posts().map((post) => post.url),
-    ["http://localhost:51827/token", "http://localhost:41827/token"],
-    "tries the usual port, finds VS Code on the fallback one and sends there",
-  );
-  assert.equal(page.sync().vscodeReachable, true);
-  assert.equal(page.sync().lastError, null);
-  assert.equal(typeof page.sync().syncedTokenExp, "number");
-
+  assert.deepEqual(page.posts().map(post=>post.url),["http://localhost:41827/token"],
+    "read-only discovery chooses the configured fallback before the one write");
+  assert.equal(page.sync().vscodeReachable,true);
+  assert.equal(page.sync().lastError,null);
+  assert.equal(typeof page.sync().syncedTokenExp,"number");
   page.openSocket(`${hub}?access_token=${jwt(90)}`);
   await settle();
-  assert.equal(page.posts().length, 3, "the renewed token needs a single request");
-  assert.equal(page.posts()[2].url, "http://localhost:41827/token");
-  console.log("  ✓ con el puerto habitual reservado, encuentra VS Code en uno de reserva");
+  assert.equal(page.posts().length,2,"the renewed token needs a single request");
+  assert.equal(page.posts()[1].url,"http://localhost:41827/token");
+  console.log("  ✓ configured fallback discovered before credential POST");
 }
 
 /**
@@ -417,14 +425,59 @@ async function testForeignServerOnAFallbackPort() {
   await settle();
   assert.deepEqual(
     page.posts().map((post) => post.url),
-    ["http://localhost:51827/token"],
-    "the token only goes to a port that identified itself as VS Code",
+    [],
+    "no credential write to unavailable or foreign configured receiver",
   );
   assert.equal(page.sync().vscodeReachable, false);
   assert.equal(page.sync().lastError, "unreachable");
   console.log("  ✓ un programa ajeno en un puerto de reserva no recibe el token");
 }
 
+async function testAmbiguousWriteNoReplay(){
+  let accepted=false;
+  const page=load({configuredPorts:[51827,41827],vscode:request=>request.method==="GET"?200:accepted?200:0});
+  const hub="wss://substrate.office.com/m365Copilot/Chathub/o@t";
+  const token=jwt(60);
+  page.openSocket(`${hub}?access_token=${token}`);
+  await settle();
+  assert.deepEqual(page.posts().map(p=>p.url),["http://localhost:51827/token"]);
+  assert.equal(page.posts()[0]?.redirect,"error");
+  assert.equal(page.posts()[0]?.anonymous,true);
+  assert.equal(page.sync().syncedTokenExp,null);
+  accepted=true;
+  for(const timer of page.intervals)if(timer.ms===30_000)timer.fn();
+  page.menuHandlers[1]?.();
+  await settle();
+  assert.equal(page.posts().length,1,"no automatic or manual replay of unresolved token");
+  const reopened=load({persisted:page.gm,vscode:()=>200});
+  reopened.menuHandlers[1]?.();
+  await settle();
+  assert.equal(reopened.posts().length,0,"unknown delivery survives userscript restart");
+  page.openSocket(`${hub}?access_token=${jwt(90)}`);
+  await settle();
+  assert.equal(page.posts().length,2,"fresh token may send normally");
+  assert.equal(page.posts()[1]?.url,"http://localhost:51827/token");
+  console.log("  ✓ ambiguous status0 never causes alternate or same-token replay");
+}
+async function testRedirectAndUnsupportedManager(){
+  const hub="wss://substrate.office.com/m365Copilot/Chathub/o@t";
+  const unsupported=load({manager:{scriptHandler:"Violentmonkey",version:"2.32.0"}});
+  unsupported.openSocket(`${hub}?access_token=${jwt(60)}`);
+  await settle();
+  assert.ok(unsupported.capture().accessToken);
+  assert.equal(unsupported.posts().length,0,"unsupported redirect denial: capture only");
+  const redirected=load({vscode:request=>request.method==="GET"?200:{status:200,body:"",finalUrl:"http://localhost:41827/token"}});
+  redirected.openSocket(`${hub}?access_token=${jwt(60)}`);
+  await settle();
+  assert.equal(redirected.posts().length,1);
+  assert.equal(redirected.sync().syncedTokenExp,null,"mismatched final URL is not confirmation");
+  redirected.menuHandlers[1]?.();
+  await settle();
+  assert.equal(redirected.posts().length,1);
+  console.log("  ✓ raw delivery requires documented redirect denial and exact final URL");
+}
+await testAmbiguousWriteNoReplay();
+await testRedirectAndUnsupportedManager();
 await testWebSocketCaptureAndSync();
 await testEncryptedTokenOfPersonalAccounts();
 await testVsCodeRejectsTheToken();
