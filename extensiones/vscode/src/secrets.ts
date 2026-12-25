@@ -22,17 +22,19 @@ export function unusableTokenMessage(profile: CopilotProfile): string {
  */
 export class ProfileStore {
   private cached: CopilotProfile | null | undefined;
+  private revision = 0;
   private readonly changeEmitter = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changeEmitter.event;
+  private readonly secrets: vscode.SecretStorage;
 
-  constructor(private readonly secrets: vscode.SecretStorage) {
+  constructor(secrets: vscode.SecretStorage) {
+    this.secrets = secrets;
     // Cross-window sync: another window writing the secret should refresh
     // this window's cache and picker.
     this.disposable = secrets.onDidChange((e) => {
       if (e.key === SECRET_KEY) {
         debug("profile", "the stored secret changed (this or another window); cache dropped");
-        this.cached = undefined;
-        this.changeEmitter.fire();
+        this.publish(undefined);
       }
     });
   }
@@ -40,18 +42,23 @@ export class ProfileStore {
   private readonly disposable: vscode.Disposable;
 
   async get(): Promise<CopilotProfile | null> {
-    if (this.cached !== undefined) return this.cached;
-    const raw = await this.secrets.get(SECRET_KEY);
-    if (!raw) {
-      this.cached = null;
-      return null;
-    }
-    try {
-      this.cached = JSON.parse(raw) as CopilotProfile;
-    } catch {
-      this.cached = null;
+    while (this.cached === undefined) {
+      const revision = this.revision;
+      const raw = await this.secrets.get(SECRET_KEY);
+      if (revision !== this.revision) continue;
+      try {
+        this.cached = raw ? (JSON.parse(raw) as CopilotProfile) : null;
+      } catch {
+        this.cached = null;
+      }
     }
     return this.cached;
+  }
+
+  private publish(profile: CopilotProfile | null | undefined): void {
+    this.revision++;
+    this.cached = profile;
+    this.changeEmitter.fire();
   }
 
   async has(): Promise<boolean> {
@@ -81,16 +88,14 @@ export class ProfileStore {
   async set(profile: CopilotProfile): Promise<CopilotProfile> {
     await this.secrets.store(SECRET_KEY, JSON.stringify(profile));
     debug("profile", "profile stored in SecretStorage", () => describeProfile(profile));
-    this.cached = profile;
-    this.changeEmitter.fire();
+    this.publish(profile);
     return profile;
   }
 
   async clear(): Promise<void> {
     await this.secrets.delete(SECRET_KEY);
     debug("profile", "profile deleted from SecretStorage");
-    this.cached = null;
-    this.changeEmitter.fire();
+    this.publish(null);
   }
 
   dispose(): void {

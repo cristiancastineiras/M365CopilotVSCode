@@ -407,8 +407,10 @@ Por eso la extensión pide a tu cuenta su propio menú de modelos — el que te
 muestra la web de M365 Copilot — con el mismo token que usa el chat
 (`GET /m365Copilot/getgptlist`). Lo pide al arrancar, cada vez que llega un
 token nuevo (puede ser de otra cuenta) y cuando ejecutas **M365 Copilot:
-Actualizar modelos**; el selector de modelos del chat se actualiza solo, y el
-último menú se guarda para cuando no hay red. Con una licencia de Microsoft 365
+Actualizar modelos**; el selector de modelos del chat se actualiza solo. Los
+menús sin conexión y los avisos de disponibilidad se guardan por separado para
+cada cuenta. Al cambiar de cuenta o cerrar sesión, se quita el estado de la
+cuenta anterior del selector. Con una licencia de Microsoft 365
 Copilot el menú trae además los modelos de la licencia (Claude Opus 5.5, Claude
 Sonnet 5 / 5.5, GPT-6, GPT-6.1 Sol…): la extensión pide los dos menús y manda
 los turnos de esos modelos con la licencia. Claude necesita que tu

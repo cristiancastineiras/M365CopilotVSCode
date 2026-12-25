@@ -126,11 +126,19 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
    * @param onTokenRejected called when a pushed profile cannot be used: the
    * browser retries in silence, so without this only the log would say so.
    */
+  private readonly store: ProfileStore;
+  private readonly onTokenReceived: ((profile: CopilotProfile) => void) | undefined;
+  private readonly onTokenRejected: ((reason: string) => void) | undefined;
+
   constructor(
-    private readonly store: ProfileStore,
-    private readonly onTokenReceived?: (profile: CopilotProfile) => void,
-    private readonly onTokenRejected?: (reason: string) => void,
-  ) {}
+    store: ProfileStore,
+    onTokenReceived?: (profile: CopilotProfile) => void,
+    onTokenRejected?: (reason: string) => void,
+  ) {
+    this.store = store;
+    this.onTokenReceived = onTokenReceived;
+    this.onTokenRejected = onTokenRejected;
+  }
 
   /**
    * Deja pedido un cierre de sesión completo y devuelve su id. El id es el

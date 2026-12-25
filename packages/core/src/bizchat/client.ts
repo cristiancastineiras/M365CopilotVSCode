@@ -696,8 +696,9 @@ function remoteWorkOf(message: Record<string, unknown>): string | null {
 export type ModelOutcomeListener = (
   tone: string,
   available: boolean,
-  reason?: string,
-  until?: number,
+  reason: string | undefined,
+  until: number | undefined,
+  profile: CopilotProfile,
 ) => void;
 let modelOutcomeListener: ModelOutcomeListener | undefined;
 
@@ -1233,13 +1234,14 @@ export async function streamCopilotTurn(options: {
       if (error instanceof CopilotAuthError && error.statusCode === 401)
         tokenRejectedListener?.(profile.accessToken);
       if (error instanceof CopilotModelUnavailableError)
-        modelOutcomeListener?.(error.tone, false, error.serverReply);
+        modelOutcomeListener?.(error.tone, false, error.serverReply, undefined, profile);
       if (error instanceof CopilotQuotaExhaustedError && error.tone) {
         modelOutcomeListener?.(
           error.tone,
           false,
           error.serverMessage || error.message,
           error.resetsAt,
+          profile,
         );
       }
       if (error instanceof CopilotThrottledError) {
@@ -1330,7 +1332,7 @@ export async function streamCopilotTurn(options: {
       }));
       if (totalEmittedChars === 0) log(t("log.turnEmpty"));
       else {
-        if (tone) modelOutcomeListener?.(tone, true);
+        if (tone) modelOutcomeListener?.(tone, true, undefined, undefined, profile);
         // An answer: whatever throttle there was has lifted.
         noteServed();
       }

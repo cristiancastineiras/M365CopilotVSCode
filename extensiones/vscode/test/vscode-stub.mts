@@ -4,7 +4,8 @@
  * Configuration values come from `globalThis.__vscodeConfig`, set by tests.
  */
 export class Disposable {
-  constructor(private readonly fn?: () => void) {}
+  private readonly fn: (() => void) | undefined;
+  constructor(fn?: () => void) { this.fn = fn; }
   dispose(): void {
     this.fn?.();
   }

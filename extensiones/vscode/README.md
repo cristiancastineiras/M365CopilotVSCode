@@ -392,9 +392,11 @@ So the extension asks your account for its own model menu — the one the M365
 Copilot web app shows you — with the same token the chat uses
 (`GET /m365Copilot/getgptlist`). It asks on start, every time a new token
 arrives (it may be another account) and when you run **M365 Copilot: Update
-models**; the chat's model picker updates by itself, and the last menu is kept
-for when the network is down. With a Microsoft 365 Copilot licence the menu
-also has the licence's models (Claude Opus 5.5, Claude Sonnet 5 / 5.5, GPT-6,
+models**; the chat's model picker updates by itself. Offline menus and
+availability warnings are kept separately for each account. Switching
+accounts or signing out clears the previous account's picker state. With a
+Microsoft 365 Copilot licence the menu also has the licence's models (Claude
+Opus 5.5, Claude Sonnet 5 / 5.5, GPT-6,
 GPT-6.1 Sol…): the extension asks for both menus and sends those models' turns
 on the licence. Claude needs your admin to have Anthropic models enabled.
 

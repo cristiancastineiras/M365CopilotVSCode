@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import * as vscode from "vscode";
+import { extractClaims } from "@m365copilot/core";
 import {
   onModelOutcome,
   type AccountTier,
@@ -10,6 +12,7 @@ import {
   parseCustomModels,
   unannounced,
   type CatalogModel,
+  type CopilotProfile,
   type ModelEntry,
   debug,
 } from "@m365copilot/core/bizchat";
@@ -30,10 +33,15 @@ export type CopilotModel = CatalogModel;
 const FIRST_FETCH_DELAY_MS = 5_000;
 
 const MENU_CACHE_KEY = "m365copilot.models.account";
-/** Left by versions that took the list from models.json and the web app's chats. */
-const RETIRED_KEYS = ["m365copilot.models.catalog", "m365copilot.models.observed"];
-const ANNOUNCED_KEY = "m365copilot.models.announced";
 const UNAVAILABLE_KEY = "m365copilot.models.unavailable";
+const ANNOUNCED_KEY = "m365copilot.models.announced";
+// Unscoped menus and warnings cannot safely be attributed to any account.
+const RETIRED_KEYS = [
+  "m365copilot.models.catalog",
+  "m365copilot.models.observed",
+  MENU_CACHE_KEY,
+  UNAVAILABLE_KEY,
+];
 /**
  * How long a model the service refused stays flagged. Not for ever: new
  * models reach a tenant in phases over days, and usage limits reset.
@@ -91,9 +99,12 @@ export function editorTone(): string | null {
   return findModel(editorModelId())?.tone ?? null;
 }
 
-interface MenuCache {
-  readonly entries: ModelEntry[];
-  readonly fetchedAt: number;
+function pickerScope(profile: CopilotProfile): string {
+  const claims = profile.claims ?? extractClaims(profile.accessToken);
+  const user = claims?.oid?.trim() || claims?.upn?.trim().toLowerCase();
+  const tenant = claims?.tid?.trim();
+  const identity = user && tenant ? ["account", tenant, user] : ["token", profile.accessToken];
+  return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }
 
 /**
@@ -111,16 +122,27 @@ export class ModelRegistry implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private timer: NodeJS.Timeout | undefined;
   private loading: Promise<string | undefined> | undefined;
+  private scope: string | undefined;
+  private generation = 0;
+  private disposed = false;
+  private readonly memento: vscode.Memento;
+  private readonly store: ProfileStore;
+  private readonly log: (message: string) => void;
 
-  constructor(
-    private readonly memento: vscode.Memento,
-    private readonly store: ProfileStore,
-    private readonly log: (message: string) => void,
-  ) {
+  constructor(memento: vscode.Memento, store: ProfileStore, log: (message: string) => void) {
+    this.memento = memento;
+    this.store = store;
+    this.log = log;
     for (const key of RETIRED_KEYS)
-      if (memento.get(key) !== undefined) void memento.update(key, undefined);
+      if (memento.get(key) !== undefined) this.inBackground(memento.update(key, undefined));
     this.disposables.push(
-      store.onDidChange(() => void this.refresh()),
+      store.onDidChange(() => {
+        this.generation++;
+        this.loading = undefined;
+        this.scope = undefined;
+        this.recompute(false, true);
+        this.inBackground(this.refresh());
+      }),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration("m365copilot.models")) return;
         this.recompute();
@@ -134,7 +156,12 @@ export class ModelRegistry implements vscode.Disposable {
       }),
     );
     this.recompute(false);
-    this.timer = setTimeout(() => void this.refresh(), FIRST_FETCH_DELAY_MS);
+    this.inBackground(this.syncProfile(this.generation));
+    this.timer = setTimeout(() => this.inBackground(this.refresh()), FIRST_FETCH_DELAY_MS);
+    // Forced turns from chat and editor features all report to the picker.
+    onModelOutcome((tone, available, reason, until, profile) =>
+      this.inBackground(this.setAvailability(profile, tone, available, reason, until)),
+    );
   }
 
   get models(): readonly CopilotModel[] {
@@ -147,23 +174,40 @@ export class ModelRegistry implements vscode.Disposable {
    * overlap share one load.
    */
   refresh(): Promise<string | undefined> {
-    this.loading ??= this.loadMenu().finally(() => (this.loading = undefined));
+    if (this.disposed) return Promise.resolve(undefined);
+    const generation = this.generation;
+    this.loading ??= this.loadMenu(generation).finally(() => {
+      if (generation === this.generation) this.loading = undefined;
+    });
     return this.loading;
   }
 
-  private async loadMenu(): Promise<string | undefined> {
+  private async syncProfile(generation: number): Promise<CopilotProfile | null | undefined> {
     const profile = await this.store.get();
-    if (!profile || !isTokenUsable(profile)) return t("models.noToken");
+    if (generation !== this.generation) return undefined;
+    const scope = profile ? pickerScope(profile) : undefined;
+    if (scope !== this.scope) {
+      this.scope = scope;
+      this.recompute(false, true);
+    }
+    return profile;
+  }
+
+  private async loadMenu(generation: number): Promise<string | undefined> {
     try {
+      const profile = await this.syncProfile(generation);
+      if (generation !== this.generation) return this.loading;
+      if (!profile || !isTokenUsable(profile)) return t("models.noToken");
+      const cacheKey = `${MENU_CACHE_KEY}.${pickerScope(profile)}`;
       const entries = await fetchModelMenu({ profile });
-      await this.memento.update(MENU_CACHE_KEY, {
-        entries,
-        fetchedAt: Date.now(),
-      } satisfies MenuCache);
+      if (generation !== this.generation) return this.loading;
+      await this.memento.update(cacheKey, entries);
+      if (generation !== this.generation) return this.loading;
       this.log(t("log.modelsMenu", entries.length));
       this.recompute();
       return undefined;
     } catch (error) {
+      if (generation !== this.generation) return this.loading;
       const reason = error instanceof Error ? error.message : String(error);
       this.log(t("log.modelsMenuFailed", reason));
       return reason;
@@ -172,8 +216,8 @@ export class ModelRegistry implements vscode.Disposable {
 
   /** Whether the service recently refused this model for this account (Auto never is). */
   unavailability(tone: string | null): Unavailability | undefined {
-    if (!tone) return undefined;
-    const entry = this.memento.get<Record<string, Unavailability>>(UNAVAILABLE_KEY, {})[tone];
+    if (!tone || !this.scope) return undefined;
+    const entry = this.availabilityFlags(`${UNAVAILABLE_KEY}.${this.scope}`)[tone];
     return entry && stillUnavailable(entry, Date.now()) ? entry : undefined;
   }
 
@@ -183,15 +227,29 @@ export class ModelRegistry implements vscode.Disposable {
    * flips, so the model shows its warning — or loses it — right away.
    */
   async setAvailability(
+    profile: CopilotProfile,
     tone: string,
     available: boolean,
     reason = "",
     until?: number,
   ): Promise<void> {
+    const generation = this.generation;
+    const active = await this.syncProfile(generation);
+    if (
+      generation !== this.generation ||
+      !this.scope ||
+      !active ||
+      active.accessToken !== profile.accessToken ||
+      this.scope !== pickerScope(profile) ||
+      !isTokenUsable(active)
+    ) {
+      return;
+    }
+    const cacheKey = `${UNAVAILABLE_KEY}.${this.scope}`;
     const wasFlagged = Boolean(this.unavailability(tone));
     const now = Date.now();
     const next = Object.fromEntries(
-      Object.entries(this.memento.get<Record<string, Unavailability>>(UNAVAILABLE_KEY, {})).filter(
+      Object.entries(this.availabilityFlags(cacheKey)).filter(
         ([key, entry]) => key !== tone && stillUnavailable(entry, now),
       ),
     );
@@ -202,28 +260,40 @@ export class ModelRegistry implements vscode.Disposable {
         ...(until !== undefined && until > now ? { until } : {}),
       };
     } else if (!wasFlagged) return;
-    await this.memento.update(UNAVAILABLE_KEY, next);
+    await this.memento.update(cacheKey, next);
+    if (generation !== this.generation) return;
     this.log(t(available ? "log.modelAvailable" : "log.modelUnavailable", tone, reason));
-    if (wasFlagged !== !available) this.changed.fire();
+    this.changed.fire();
   }
 
-  private recompute(announce = true): void {
+  private availabilityFlags(key: string): Record<string, Unavailability> {
+    return this.memento.get<Record<string, Unavailability>>(key, {});
+  }
+
+  private inBackground(work: PromiseLike<unknown>): void {
+    void Promise.resolve(work).catch((error: unknown) => {
+      this.log(t("log.modelsStateFailed", error instanceof Error ? error.message : String(error)));
+    });
+  }
+
+  private recompute(announce = true, force = false): void {
     const next = mergeModels({
-      account: this.memento.get<MenuCache>(MENU_CACHE_KEY)?.entries ?? null,
+      account: this.scope
+        ? (this.memento.get<ModelEntry[]>(`${MENU_CACHE_KEY}.${this.scope}`) ?? null)
+        : null,
       custom: parseCustomModels(
         vscode.workspace.getConfiguration("m365copilot.models").get<unknown>("custom", []),
       ),
     });
-    const before = this.current.map((model) => `${model.id}|${model.name}|${model.tone}`).join(",");
-    const after = next.map((model) => `${model.id}|${model.name}|${model.tone}`).join(",");
+    const changed = JSON.stringify(this.current) !== JSON.stringify(next);
     this.current = next;
     debug(
       "models",
-      `model list recomputed: ${next.length} models${before !== after ? " (changed)" : " (same as before)"}`,
+      `model list recomputed: ${next.length} models${changed ? " (changed)" : " (same as before)"}`,
       () => next.map((model) => ({ id: model.id, tone: model.tone, source: model.source })),
     );
-    if (before !== after) this.changed.fire();
-    if (announce) void this.announce(next);
+    if (force || changed) this.changed.fire();
+    if (announce) this.inBackground(this.announce(next));
   }
 
   /** One notification per model that appears for the first time (not on every start). */
@@ -241,6 +311,9 @@ export class ModelRegistry implements vscode.Disposable {
 
   dispose(): void {
     if (this.timer) clearTimeout(this.timer);
+    this.disposed = true;
+    this.generation++;
+    this.loading = undefined;
     if (registry === this) onModelOutcome(undefined);
     this.changed.dispose();
     for (const disposable of this.disposables) disposable.dispose();
@@ -255,13 +328,6 @@ export function installModelRegistry(
   log: (message: string) => void,
 ): ModelRegistry {
   registry = new ModelRegistry(memento, store, log);
-  // Every turn with a forced model, from any feature (chat, inline edit,
-  // review, commit messages…), tells the registry whether that model ran.
-  const current = registry;
-  onModelOutcome(
-    (tone, available, reason, until) =>
-      void current.setAvailability(tone, available, reason, until),
-  );
   return registry;
 }
 
