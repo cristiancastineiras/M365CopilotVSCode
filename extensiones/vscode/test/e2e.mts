@@ -1908,11 +1908,11 @@ async function testModelAvailability() {
     // Throttling says nothing about the model: its own error (here a completion
     // frame that says so in words), nothing flagged.
     await assert.rejects(turn("Gpt_Throttled"), CopilotThrottledError);
-    assert.ok(accountThrottledUntil() !== undefined, "las peticiones automáticas esperan");
+    assert.ok(accountThrottledUntil(Date.now(), makeProfile(server.port)) !== undefined, "las peticiones automáticas esperan");
     // Auto is never "unavailable": it sends `magic`, and a canned reply there is just the answer.
     assert.equal(await turn(null), "Sorry, I can’t help with that.");
     assert.equal(server.tones.at(-1), "magic");
-    assert.equal(accountThrottledUntil(), undefined, "una respuesta levanta el throttling");
+    assert.equal(accountThrottledUntil(Date.now(), makeProfile(server.port)), undefined, "una respuesta levanta el throttling");
     // Not retried: the same model would be refused again.
     const before = server.tones.length;
     await assert.rejects(turn("Gpt_9_Chat", true), CopilotModelUnavailableError);
@@ -2906,7 +2906,7 @@ function testThrottleState() {
     unsubscribeBroken();
     noteServed();
   }
-  assert.deepEqual(changes, [
+  assert.deepEqual(changes.map(({ until, began }) => ({ until, began })), [
     { until: t0 + THROTTLE_HOLD_MS, began: true },
     { until: t0 + 10 * 60_000 + THROTTLE_HOLD_MS, began: false },
     { until: undefined, began: false },
@@ -3061,7 +3061,7 @@ async function testThrottledTurn() {
       retryDelayMs: 1,
     }).then(() => text);
   };
-  noteServed();
+  noteServed(makeProfile(server.port));
   try {
     const before = Date.now();
     await assert.rejects(turn(), (error: unknown) => {
@@ -3077,7 +3077,7 @@ async function testThrottledTurn() {
       return true;
     });
     assert.equal(server.connections.length, 1, "no se reintenta: solo lo alargaría");
-    const until = accountThrottledUntil();
+    const until = accountThrottledUntil(Date.now(), makeProfile(server.port));
     assert.ok(
       until !== undefined && until >= before + THROTTLE_HOLD_MS,
       "las peticiones automáticas esperan",
@@ -3096,12 +3096,12 @@ async function testThrottledTurn() {
     // Any answered turn proves it lifted.
     throttle = false;
     assert.equal(await turn(), "OK");
-    assert.equal(accountThrottledUntil(), undefined);
+    assert.equal(accountThrottledUntil(Date.now(), makeProfile(server.port)), undefined);
     assert.equal(changes.at(-1)?.until, undefined);
   } finally {
     unsubscribe();
     onModelOutcome(undefined);
-    noteServed();
+    noteServed(makeProfile(server.port));
     server.close();
   }
   console.log(

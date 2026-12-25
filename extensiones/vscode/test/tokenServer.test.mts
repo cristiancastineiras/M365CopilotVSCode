@@ -8,7 +8,8 @@ import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import { parsePastedProfile } from "@m365copilot/core/bizchat";
 import { TokenAutoRefreshServer } from "../src/tokenServer.ts";
-import type { ProfileStore } from "../src/secrets.ts";
+import { ProfileStore } from "../src/secrets.ts";
+import type { SecretStorage } from "vscode";
 
 function fakeJwt(claims: Record<string, unknown>): string {
   const b64 = (v: unknown): string => Buffer.from(JSON.stringify(v)).toString("base64url");
@@ -132,6 +133,64 @@ await test("paired mode refuses raw token reads and authenticates a configured p
     assert.equal(result.accessToken,profile.accessToken);
     await assert.rejects(()=>pairedExchange({...caller,keyHex:"cd".repeat(32)},"pull","",pairedHttpTransport(port)));
   }finally{server.dispose();delete (globalThis as {__vscodeConfig?:unknown}).__vscodeConfig;}
+});
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(r => { resolve = r; });
+  return { promise, resolve };
+}
+function delayedStore() {
+  let persisted: string | undefined;
+  let block: ReturnType<typeof deferred> | undefined;
+  let entered: ReturnType<typeof deferred> | undefined;
+  const storage = {
+    get: async () => persisted,
+    store: async (_key: string, value: string) => {
+      const gate = block;
+      block = undefined;
+      if (gate) { entered?.resolve(); await gate.promise; }
+      persisted = value;
+    },
+    delete: async () => { persisted = undefined; },
+    onDidChange: () => ({ dispose() {} }),
+  } as unknown as SecretStorage;
+  return {
+    store: new ProfileStore(storage),
+    delayNext: () => { block = deferred(); entered = deferred(); return { gate: block, entered }; },
+    persisted: () => persisted,
+  };
+}
+await test("signout serialized after an in-flight profile push", async () => {
+  const fixture = delayedStore();
+  const { gate, entered } = fixture.delayNext();
+  const pushed = fixture.store.setFromPaste(profile.accessToken);
+  try {
+    await entered.promise;
+    const clear = fixture.store.clear();
+    await Promise.resolve();
+    gate.resolve();
+    await Promise.all([pushed, clear]);
+    assert.equal(fixture.persisted(), undefined);
+    assert.equal(await fixture.store.get(), null);
+  } finally { gate.resolve(); fixture.store.dispose(); }
+});
+await test("late rejection cannot overwrite a newer profile write", async () => {
+  const fixture = delayedStore();
+  const next = parsePastedProfile(fakeJwt({ ...claims, upn: "other@example.com" }));
+  await fixture.store.set(profile);
+  const { gate, entered } = fixture.delayNext();
+  const rejection = fixture.store.markRejected(profile.accessToken);
+  try {
+    await entered.promise;
+    const writing = fixture.store.set(next);
+    // Let the new write race the old rejection's deferred persistence.
+    await new Promise(r => setImmediate(r));
+    gate.resolve();
+    await Promise.all([writing, rejection]);
+    assert.equal((await fixture.store.get())?.accessToken, next.accessToken);
+    assert.equal(JSON.parse(fixture.persisted()!).accessToken, next.accessToken);
+  } finally { gate.resolve(); fixture.store.dispose(); }
 });
 
 if (failed > 0) {

@@ -122,9 +122,15 @@ export class M365InlineCompletionProvider implements vscode.InlineCompletionItem
     const suffix = textAfter(document, position);
     if (!prefix.trim()) return undefined;
 
+    const profile = await this.store.get();
+    if (!profile || !isTokenUsable(profile)) {
+      debug("complete", "skipped: no usable token");
+      return undefined;
+    }
+
     // M365 is limiting the account: every suggestion is a request and would
     // only extend it, so wait it out (an answer to anything else clears it).
-    const throttledUntil = accountThrottledUntil();
+    const throttledUntil = accountThrottledUntil(Date.now(), profile);
     if (throttledUntil !== undefined) {
       debug("complete", "skipped: the account is throttled", {
         until: new Date(throttledUntil).toISOString(),
@@ -148,12 +154,6 @@ export class M365InlineCompletionProvider implements vscode.InlineCompletionItem
         line: position.line + 1,
       });
       return [toItem(cached, position)];
-    }
-
-    const profile = await this.store.get();
-    if (!profile || !isTokenUsable(profile)) {
-      debug("complete", "skipped: no usable token");
-      return undefined;
     }
 
     if (!invokedByHand && settings.debounceMs > 0) {

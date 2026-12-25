@@ -1289,7 +1289,7 @@ export async function streamCopilotTurn(options: {
       }
       if (error instanceof CopilotThrottledError) {
         log(t("log.throttled", error.errorCode, formatMoment(error.until)));
-        noteThrottled();
+        noteThrottled(Date.now(), profile);
       }
       summary.chars = totalEmittedChars;
       try { callbacks.onQuotaObservation?.(summary.quotaObservation()); } catch { /* telemetry must not change turn outcome */ }
@@ -1378,7 +1378,7 @@ export async function streamCopilotTurn(options: {
       else {
         if (tone) modelOutcomeListener?.(tone, true, undefined, undefined, profile);
         // An answer: whatever throttle there was has lifted.
-        noteServed();
+        noteServed(profile);
       }
       summary.chars = totalEmittedChars;
       try { callbacks.onQuotaObservation?.(summary.quotaObservation()); } catch { /* telemetry must not change turn outcome */ }

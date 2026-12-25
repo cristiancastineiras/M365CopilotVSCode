@@ -101,7 +101,7 @@ export class M365StatusBar implements CompletionBusySink, vscode.Disposable {
       suffix = ` ${minutes}m`;
     }
     // M365 is limiting the account: automatic requests are paused (throttle.ts).
-    const throttledUntil = accountThrottledUntil();
+    const throttledUntil = accountThrottledUntil(Date.now(), profile);
     if (usable && throttledUntil !== undefined) icon = "$(watch)";
     if (this.busy) icon = "$(loading~spin)";
 

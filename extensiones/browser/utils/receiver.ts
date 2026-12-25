@@ -67,6 +67,44 @@ export async function postToAllReceivers(
 
 import {pairedExchange,pairedHttpTransport,type PeerPair,type PairOperation,type PeerTransport} from "@m365copilot/core";
 
+/**
+ * Serialize a reset behind any in-process push and fence new pushes as soon
+ * as reset is admitted. This cannot certify a lost remote ACK or survive a
+ * worker restart: persistent cross-process revocation remains separately held.
+ */
+export class CredentialDeliveryFence {
+  private active: Promise<boolean> | undefined;
+  private resetting = false;
+  private readonly captures = new Set<Promise<void>>();
+
+  async capture(operation: () => Promise<void>): Promise<void> {
+    if (this.resetting) return;
+    const capture = Promise.resolve().then(operation);
+    this.captures.add(capture);
+    try { await capture; } finally { this.captures.delete(capture); }
+  }
+
+  send(operation: () => Promise<boolean>): Promise<boolean> {
+    if (this.resetting || this.active) return Promise.resolve(false);
+    const active = Promise.resolve().then(operation).finally(() => {
+      if (this.active === active) this.active = undefined;
+    });
+    this.active = active;
+    return active;
+  }
+
+  async reset<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.resetting) throw new Error("Credential reset already in progress");
+    this.resetting = true;
+    try {
+      await Promise.allSettled([...this.captures, ...(this.active ? [this.active] : [])]);
+      return await operation();
+    } finally {
+      this.resetting = false;
+    }
+  }
+}
+
 export interface PairedReceiverEndpoint {readonly port:number;readonly pair:PeerPair}
 export type PairDeliveryStatus="confirmed"|"rejected"|"unknown";
 export interface PairDeliveryReceipt {readonly port:number;readonly status:PairDeliveryStatus}

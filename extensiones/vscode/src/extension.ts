@@ -21,6 +21,7 @@ import {
   setTemporaryChat,
   setTestEndpointBase,
   onThrottleChange,
+  throttleAccountScope,
   onTokenRejected,
 } from "@m365copilot/core/bizchat";
 import { installModelRegistry } from "./models";
@@ -116,7 +117,10 @@ export function activate(context: vscode.ExtensionContext): TestingApi | undefin
   const stopWatchingThrottle = onThrottleChange((change) => {
     statusBar.refresh();
     if (change.began && change.until !== undefined) {
-      void vscode.window.showWarningMessage(t("throttle.notice", formatMoment(change.until)));
+      void store.get().then(profile => {
+        if (profile && change.account === throttleAccountScope(profile))
+          void vscode.window.showWarningMessage(t("throttle.notice", formatMoment(change.until!)));
+      });
     }
   });
   // Right after the store and the status bar, before the first request can

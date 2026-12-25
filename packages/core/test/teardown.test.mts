@@ -128,6 +128,7 @@ import {
   CopilotTeardownTimeoutError,
   CopilotUnconfirmedTeardownError,
   type CopilotTurnHandle,
+  noteThrottled, noteServed, accountThrottledUntil, THROTTLE_HOLD_MS,
 } from "../src/bizchat/index.ts";
 import type { CopilotProfile } from "../src/bizchat/profile.ts";
 
@@ -2078,6 +2079,18 @@ async function testTerminalEvidence(kind: "close" | "noid" | "unbound-end" | "fo
   }
 }
 const tests: Array<[string, () => Promise<void>]> = [
+  ["late success in account A cannot clear account B throttle", async () => {
+    const a = makeProfile(0);
+    const b = {...a, claims: {...a.claims, oid: "other-oid"}};
+    const now = Date.now();
+    noteThrottled(now, b);
+    assert.equal(accountThrottledUntil(now, a), undefined);
+    assert.equal(accountThrottledUntil(now, b), now + THROTTLE_HOLD_MS);
+    noteServed(a);
+    assert.equal(accountThrottledUntil(now, b), now + THROTTLE_HOLD_MS);
+    noteServed(b);
+    assert.equal(accountThrottledUntil(now, b), undefined);
+  }],
   ["bare SignalR close cannot confirm teardown", () => testTerminalEvidence("close")],
   ["no-id completion cannot confirm teardown", () => testTerminalEvidence("noid")],
   ["unbound EndOfRequest cannot confirm teardown", () => testTerminalEvidence("unbound-end")],

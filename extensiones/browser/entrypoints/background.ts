@@ -11,7 +11,7 @@ import {
   TOKEN_SERVER_PORT,
   isTokenServerHealth,
 } from "@m365copilot/core";
-import { fetchReceiver, postPairedReceivers } from "@/utils/receiver";
+import { CredentialDeliveryFence, fetchReceiver, postPairedReceivers } from "@/utils/receiver";
 import { ext } from "@/utils/api";
 import { registerHandlers } from "@/utils/messaging";
 import {
@@ -83,15 +83,22 @@ export default defineBackground(() => {
    * auto-renovador saber si hace falta reenviar (p. ej. porque VS Code arrancó
    * después de la captura) sin repetir POSTs a ciegas.
    */
-  let pairedSendActive=false;
+  const credentialFence = new CredentialDeliveryFence();
   const fingerprint=async(value:string):Promise<string>=>{
     const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value));
     return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,"0")).join("");
   };
-  async function sendProfileToVSCode(store: unknown): Promise<boolean> {
+  function sendProfileToVSCode(store: unknown): Promise<boolean> {
+    return credentialFence.send(() => deliverProfile(store));
+  }
+
+  async function deliverProfile(store: unknown): Promise<boolean> {
     if (await getStorage("paused")) return false;
     const profile = buildProfile(store);
     if (!profile) return false;
+    // A captured object may have survived a reset or a newer account switch.
+    const current = buildProfile(await getStorage("currentProfile"));
+    if (!current || current.accessToken !== profile.accessToken) return false;
 
     await patchStorage("syncState", { lastSyncAttemptAt: Date.now() });
 
@@ -101,8 +108,6 @@ export default defineBackground(() => {
       return false;
     }
 
-    if(pairedSendActive)return false;
-    pairedSendActive=true;
     try {
       // El cuerpo es el perfil + los ajustes de la extensión: el backend los
       // aplica (hoy VS Code ignora la clave `settings`; un servidor nuevo la lee).
@@ -147,7 +152,7 @@ export default defineBackground(() => {
       // auto-renovador reintentará en el siguiente latido.
       await patchStorage("syncState", { lastError: message });
       return false;
-    } finally { pairedSendActive=false; }
+    }
   }
 
   // ¿Está el servidor local de VS Code escuchando?
@@ -253,8 +258,14 @@ export default defineBackground(() => {
    * siguiente latido se ponga a abrir pestañas mientras el usuario está
    * escribiendo su contraseña.
    */
-  async function hardReset(
+  function hardReset(
     options: { requestId?: string | null; driveTabId?: number | null } = {},
+  ) {
+    return credentialFence.reset(() => resetMicrosoftSession(options));
+  }
+
+  async function resetMicrosoftSession(
+    options: { requestId?: string | null; driveTabId?: number | null },
   ) {
     const requestId = options.requestId ?? null;
     await setStorage("currentProfile", null);
@@ -340,23 +351,25 @@ export default defineBackground(() => {
     },
 
     PROFILE_UPDATED: async (data: any) => {
-      if (await getStorage("paused")) return { status: "ok" as const };
-      const previous = await getStorage("currentProfile");
-      if (!supersedesCapture(previous, data)) {
-        logger.debug("Un frame publicó una captura que no mejora la guardada; se ignora");
-        return { status: "ok" as const };
-      }
-      await setStorage("currentProfile", data);
+      await credentialFence.capture(async () => {
+        if (await getStorage("paused")) return;
+        const previous = await getStorage("currentProfile");
+        if (!supersedesCapture(previous, data)) {
+          logger.debug("Un frame publicó una captura que no mejora la guardada; se ignora");
+          return;
+        }
+        await setStorage("currentProfile", data);
 
-      const isNewToken = Boolean(data?.accessToken) && data.accessToken !== previous?.accessToken;
-      if (isNewToken) {
-        // Reinicia el backoff y recoge la pestaña que hubiéramos abierto.
-        await onTokenCaptured(data);
-      }
+        const isNewToken = Boolean(data?.accessToken) && data.accessToken !== previous?.accessToken;
+        if (isNewToken) {
+          // Reinicia el backoff y recoge la pestaña que hubiéramos abierto.
+          await onTokenCaptured(data);
+        }
 
-      // Un único envío por actualización: antes esto lo hacía además un listener
-      // de `chrome.storage.onChanged`, así que cada captura mandaba dos POST.
-      await sendProfileToVSCode(data);
+        // Un único envío por actualización: antes esto lo hacía además un listener
+        // de `chrome.storage.onChanged`, así que cada captura mandaba dos POST.
+        await sendProfileToVSCode(data);
+      });
       return { status: "ok" as const };
     },
 

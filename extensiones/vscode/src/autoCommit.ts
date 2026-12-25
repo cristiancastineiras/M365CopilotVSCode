@@ -555,7 +555,7 @@ class RepositoryWatch implements vscode.Disposable {
     const profile = await this.owner.deps.store.get();
     if (!profile || !isTokenUsable(profile)) return wait(t("autoCommit.reason.noToken"));
     // While M365 limits the account, the idle look waits it out; "check now" still asks.
-    const throttledUntil = accountThrottledUntil();
+    const throttledUntil = accountThrottledUntil(Date.now(), profile);
     if (!force && throttledUntil !== undefined) {
       return wait(
         t("autoCommit.reason.throttled", formatMoment(throttledUntil)),
