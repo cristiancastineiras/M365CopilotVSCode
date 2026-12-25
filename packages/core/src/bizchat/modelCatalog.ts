@@ -283,6 +283,95 @@ export function parseModelMenu(json: unknown): ModelEntry[] | null {
   return null;
 }
 
+/**
+ * Offline diagnostic only: explicit selector metadata in a RefreshNavPane
+ * snapshot and public bundle strings are different evidence. Neither
+ * automatically adds a routable model, chooses Paid, or proves a backend.
+ * Caller owns authorization, account binding, and snapshot acquisition.
+ */
+export interface SecondaryModelDiscovery {
+  readonly source: "RefreshNavPane+bundle";
+  readonly observedAt: number;
+  readonly menuStatus: "missing" | "observed" | "bounded";
+  readonly menuSelectors: readonly string[];
+  readonly bundleCandidates: readonly string[];
+  readonly bundleStatus: "unprovided" | "observed" | "bounded";
+  readonly scenario: null;
+  readonly routeEntitlement: "unverified";
+}
+export function parseSecondaryModelDiscovery(
+  snapshot: unknown, bundles: readonly string[], observedAt: number,
+): SecondaryModelDiscovery {
+  const menu = new Set<string>();
+  const candidates = new Set<string>();
+  let found = false;
+  let bounded = false;
+  let visited = 0;
+  const seen = new WeakSet<object>();
+  const selector = (value: unknown): string | null =>
+    typeof value === "string" && /^[A-Za-z][A-Za-z0-9_]{0,95}$/.test(value) ? value : null;
+  const walk = (value: unknown, depth: number, options = false): void => {
+    if (!value || typeof value !== "object") return;
+    if (++visited > 4096 || depth > 20) { bounded = true; return; }
+    if (seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const child of value.slice(0, 256)) walk(child, depth + 1, options);
+      if (value.length > 256) bounded = true;
+      return;
+    }
+    const obj = value as Record<string, unknown>;
+    if (options) {
+      if (Array.isArray(obj.itemGroup)) walk(obj.itemGroup, depth + 1, true);
+      else {
+        const id = selector(obj.id);
+        if (id && menu.size < 128) menu.add(id);
+        else if (id && !menu.has(id)) bounded = true;
+      }
+      return;
+    }
+    const optionList = obj.availableModelSelectionOptions;
+    if (Array.isArray(optionList)) {
+      found = true;
+      walk(optionList, depth + 1, true);
+    }
+    // Only inspect structural metadata; explicitly avoid chat history, message
+    // or document content, and never extract strings from arbitrary fields.
+    const keys = Object.keys(obj);
+    if (keys.length > 256) bounded = true;
+    for (const key of keys.slice(0, 256)) {
+      if (key === "availableModelSelectionOptions" || /conversation|history|message|document|content|chat/i.test(key)) continue;
+      if (visited > 4096) { bounded = true; break; }
+      walk(obj[key], depth + 1);
+    }
+  };
+  const store = snapshot && typeof snapshot === "object" ? (snapshot as { store?: unknown }).store : null;
+  walk(store, 0);
+  let chars = 0;
+  let bundleBounded = bundles.length > 8;
+  // Candidate scan is deliberately limited to explicitly quoted selectors
+  // from supplied bundle text; it is not a scan of authenticated page data.
+  const pattern = /["']((?:Gpt|GPT)_[0-9]+(?:_[0-9]+)?_[A-Za-z0-9_]{1,80}|(?:Claude|Grok)_[A-Za-z0-9_]{1,80}|Muse_Spark)["']/g;
+  for (const bundle of bundles.slice(0, 8)) {
+    if (typeof bundle !== "string" || chars >= 4_000_000 || candidates.size >= 128) { bundleBounded = true; break; }
+    const text = bundle.slice(0, 4_000_000 - chars);
+    if (text.length < bundle.length) bundleBounded = true;
+    chars += text.length;
+    for (const match of text.matchAll(pattern)) {
+      const id = selector(match[1]);
+      if (id) candidates.add(id);
+      if (candidates.size >= 128) { bundleBounded = true; break; }
+    }
+  }
+  return {
+    source: "RefreshNavPane+bundle", observedAt,
+    menuStatus: bounded ? "bounded" : found ? "observed" : "missing",
+    menuSelectors: [...menu], bundleCandidates: [...candidates],
+    bundleStatus: bundleBounded ? "bounded" : bundles.length ? "observed" : "unprovided",
+    scenario: null, routeEntitlement: "unverified",
+  };
+}
+
 interface MenuGpt {
   readonly clientPreferences?: {
     readonly modelSelectorMetadata?: { readonly availableModelSelectionOptions?: unknown };

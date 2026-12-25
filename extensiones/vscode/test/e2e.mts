@@ -71,6 +71,7 @@ import {
   parseToneSelector,
   parseCustomModels,
   parseModelMenu,
+  parseSecondaryModelDiscovery,
   prettyTone,
   unannounced,
   describeProfile,
@@ -6625,6 +6626,27 @@ function testModelCatalog() {
   // The account's menu (getgptlist): families flattened, Auto left out, junk dropped.
   assert.equal(parseModelMenu(null), null);
   assert.equal(parseModelMenu({ gptList: [{ gptId: "x" }] }), null, "no menu at all");
+  // PR #106: keep explicit account menu observations and bundle hints separate.
+  const secondary = parseSecondaryModelDiscovery({
+    store: {
+      conversationPageHistoryList: { chats: [{ title: "Claude_PrivateName", id: "Gpt_99_Secret" }] },
+      modelSelectorMetadata: { availableModelSelectionOptions: [
+        { id: "Gpt_61_Sol_Reasoning" },
+        { id: "Family", itemGroup: [{ id: "Claude_Opus" }, { id: "Claude_Opus" }] },
+        { id: "Invalid@paid" },
+      ] },
+    },
+  }, ['const x = "Claude_Opus"; const y = "Gpt_6_Sol_Reasoning";'], 1234);
+  assert.deepEqual(secondary.menuSelectors, ["Gpt_61_Sol_Reasoning", "Claude_Opus"]);
+  assert.deepEqual(secondary.bundleCandidates, ["Claude_Opus", "Gpt_6_Sol_Reasoning"]);
+  assert.equal(secondary.menuStatus, "observed");
+  assert.equal(secondary.bundleStatus, "observed");
+  assert.equal(parseSecondaryModelDiscovery({}, Array(9).fill(""), 1234).bundleStatus, "bounded");
+  assert.equal(secondary.scenario, null);
+  assert.equal(secondary.routeEntitlement, "unverified");
+  assert.equal(secondary.observedAt, 1234);
+  assert.equal(parseSecondaryModelDiscovery({ store: { unrelated: "Claude_Opus" } }, [], 1234).menuStatus, "missing");
+  assert.equal(parseSecondaryModelDiscovery({ store: { availableModelSelectionOptions: [] } }, [], 1234).menuStatus, "observed");
   const included = parseModelMenu(INCLUDED_MENU)!;
   assert.deepEqual(
     included.map((entry) => [entry.tone, entry.name]),
