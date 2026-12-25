@@ -68,6 +68,7 @@ function metadata(version) {
     ...GRANTS.map((grant) => ["grant", grant]),
     // The VS Code extension's local server (TOKEN_SERVER_URL in @m365copilot/core).
     ["connect", "localhost"],
+    ["connect", "127.0.0.1"],
   ];
   const width = Math.max(...lines.map(([key]) => key.length)) + 2;
   return [

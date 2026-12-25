@@ -240,3 +240,49 @@ export function pairedHttpTransport(port:number, fetchImpl:typeof fetch=fetch):P
   };
   return {probe:c=>request("/pair/probe",c),transfer:e=>request("/pair/transfer",e)};
 }
+
+/** No ambient pairing. Configuration must be supplied explicitly and must
+ * not be logged, returned or included in the token/profile settings payload. */
+function explicitPair(raw:unknown,localRole:PeerRole):PeerPair {
+  const value=record(raw);
+  const pair:PeerPair={
+    localId:typeof value.localId==="string"?value.localId:"",
+    remoteId:typeof value.remoteId==="string"?value.remoteId:"",
+    localRole:value.localRole as PeerRole,remoteRole:value.remoteRole as PeerRole,
+    keyHex:typeof value.keyHex==="string"?value.keyHex:"",
+  };
+  checkPair(pair);
+  if(pair.localRole!==localRole)throw fail();
+  return pair;
+}
+function configArray(raw:string|undefined):unknown[]{
+  if(!raw)return [];
+  try{
+    const value:unknown=JSON.parse(raw);
+    if(!Array.isArray(value)||value.length>16)throw fail();
+    return value;
+  }catch{throw new Error("Invalid explicit peer pairing configuration.");}
+}
+function distinctPairs(pairs:readonly PeerPair[]):void{
+  const identities=new Set<string>(), keys=new Set<string>();
+  for(const pair of pairs){
+    const identity=JSON.stringify([pair.localId,pair.remoteId]);
+    if(identities.has(identity)||keys.has(pair.keyHex))throw fail();
+    identities.add(identity);keys.add(pair.keyHex);
+  }
+}
+export function parseExplicitPeerPairs(raw:string|undefined,localRole:PeerRole):PeerPair[]{
+  const pairs=configArray(raw).map(value=>explicitPair(value,localRole));
+  distinctPairs(pairs);return pairs;
+}
+export function parseExplicitPeerEndpoints(raw:string|undefined,localRole:PeerRole):{port:number;pair:PeerPair}[]{
+  const ports=new Set<number>();
+  const peers=configArray(raw).map(value=>{
+    const endpoint=record(value);
+    const port=endpoint.port;
+    if(typeof port!=="number"||!Number.isInteger(port)||port<1||port>65535||ports.has(port))throw fail();
+    ports.add(port);
+    return {port,pair:explicitPair(endpoint.pair,localRole)};
+  });
+  distinctPairs(peers.map(peer=>peer.pair));return peers;
+}

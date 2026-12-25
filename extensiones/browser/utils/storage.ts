@@ -7,6 +7,7 @@
  * módulo, porque esas no sobreviven al siguiente despertar.
  */
 import { ext } from "./api";
+import type { PairedReceiverEndpoint, PairDeliveryStatus } from "./receiver";
 
 import { DEFAULT_EXTENSION_SETTINGS, type ExtensionSettings } from "./settings";
 
@@ -73,6 +74,9 @@ export interface StorageSchema {
    * sign-out polling. The extension stays installed but does nothing (#54).
    */
   paused: boolean;
+  /** Explicit out-of-band pairing; not part of transmitted settings. */
+  pairedReceivers: PairedReceiverEndpoint[];
+  pairedDelivery: {tokenHash:string; receipts:Record<string,PairDeliveryStatus|"started">} | null;
 }
 
 const DEFAULTS: StorageSchema = {
@@ -88,6 +92,8 @@ const DEFAULTS: StorageSchema = {
   handledSignOutId: null,
   settings: DEFAULT_EXTENSION_SETTINGS,
   paused: false,
+  pairedReceivers: [],
+  pairedDelivery: null,
 };
 
 const isStorageAvailable = (): boolean => Boolean(ext()?.storage?.local);

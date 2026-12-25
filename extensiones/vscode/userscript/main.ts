@@ -21,7 +21,8 @@ import {
   HEALTH_ENDPOINT_PATH,
   M365_CHAT_URL,
   SCAN_MISSING_MS,
-  TOKEN_ENDPOINT_PATH,
+  pairedExchange,
+  parseExplicitPeerEndpoints,
   TokenServerLocator,
   acceptToken,
   accountKind,
@@ -237,7 +238,7 @@ function offerToken(token: string | null, source: string, socketUrl?: string): v
     const accepted = acceptToken(readStore(), token, undefined, socketUrl);
     if (!accepted) return;
     writeStore({ ...accepted, tokenSource: source });
-    if (IS_TOP) void syncToVSCode(hasUnsentToken());
+    if (IS_TOP) void syncToVSCode();
   } catch {
     /* never break the page */
   }
@@ -425,12 +426,42 @@ const server = new TokenServerLocator(async (baseUrl) => {
  * for the server on the others and posts there; the token only goes to a
  * fallback port that identified itself as VS Code.
  */
+/** Legacy userscript delivery is manual and explicitly paired only. */
 async function postProfile(body: string): Promise<number> {
-  const first = await request("POST", `${server.url}${TOKEN_ENDPOINT_PATH}`, body);
-  if (first.status !== 0) return first.status;
-  const tried = server.port;
-  if (!(await server.locate()) || server.port === tried) return 0;
-  return (await request("POST", `${server.url}${TOKEN_ENDPOINT_PATH}`, body)).status;
+  try {
+    const endpoints=parseExplicitPeerEndpoints(GM_getValue<string>("m365.pairedReceivers",""),"userscript");
+    if(endpoints.length!==1)return 0;
+    const {port,pair}=endpoints[0]!;
+    const profile=JSON.parse(body) as {accessToken?:string};
+    if(typeof profile.accessToken!=="string")return 0;
+    const bytes=new TextEncoder().encode(JSON.stringify([profile.accessToken,port,pair.localId,pair.remoteId,pair.keyHex]));
+    const stamp=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),x=>x.toString(16).padStart(2,"0")).join("");
+    const receiptKey="m365.pairedDelivery";
+    const old=readJson<{stamp?:string;status?:string}>(receiptKey,{});
+    if(old.stamp===stamp)return old.status==="confirmed"?200:0;
+    GM_setValue(receiptKey,JSON.stringify({stamp,status:"started"}));
+    const reserved=readJson<{stamp?:string;status?:string}>(receiptKey,{});
+    if(reserved.stamp!==stamp||reserved.status!=="started")return 0;
+    const transportRequest=(path:"/pair/probe"|"/pair/transfer",payload:unknown)=>new Promise<unknown>((resolve,reject)=>{
+      const url=`http://127.0.0.1:${port}${path}`;
+      GM_xmlhttpRequest({
+        method:"POST",url,headers:{"Content-Type":"application/json"},data:JSON.stringify(payload),
+        redirect:"error",anonymous:true,timeout:REQUEST_TIMEOUT_MS,
+        onload:res=>{
+          if(res.finalUrl!==url||res.status<200||res.status>=300||res.responseText.length>526336){reject(new Error("Paired response refused"));return;}
+          try{resolve(JSON.parse(res.responseText));}catch{reject(new Error("Invalid paired response"));}
+        },
+        onerror:()=>reject(new Error("Paired peer unavailable")),
+        ontimeout:()=>reject(new Error("Paired peer timed out")),
+      });
+    });
+    const ack=JSON.parse(await pairedExchange(pair,"push",body,{
+      probe:c=>transportRequest("/pair/probe",c),transfer:e=>transportRequest("/pair/transfer",e),
+    }));
+    const confirmed=ack?.status===200&&ack?.body?.success===true;
+    GM_setValue(receiptKey,JSON.stringify({stamp,status:confirmed?"confirmed":"rejected"}));
+    return confirmed?200:0;
+  }catch{return 0;}
 }
 
 let syncing = false;
@@ -440,21 +471,16 @@ let syncing = false;
  * down a moment ago: send it now instead of waiting out the re-sync cooldown,
  * which only exists not to hammer a VS Code that is not running.
  */
-function hasUnsentToken(): boolean {
-  const stamp = tokenStamp(readStore());
-  const sync = readSync();
-  return stamp !== null && stamp !== sync.syncedTokenExp && sync.vscodeReachable !== false;
-}
-
-/**
- * Send the profile to VS Code when it needs it: a token it does not have yet,
- * or VS Code started after the capture — the same rule (and cooldown) as the
- * browser extension. `force` is the panel's "Send to VS Code" button.
- */
 async function syncToVSCode(force = false): Promise<boolean> {
   const store = readStore();
   const profile = profileFromCapture(store, navigator.userAgent);
   if (!profile || !isCapturedTokenUsable(store) || syncing) return false;
+  // The legacy userscript must not send automatically from multiple tabs.
+  // The browser extension owns automatic paired fan-out.
+  if(!force){
+    if(readSync().syncedTokenExp!==tokenStamp(store))writeSync({lastError:"pairing-required"});
+    return false;
+  }
   const sync = readSync();
   const now = Date.now();
   if (
@@ -485,7 +511,7 @@ async function syncToVSCode(force = false): Promise<boolean> {
       return true;
     }
     writeSync({
-      lastError: status ? `HTTP ${status}` : "unreachable",
+      lastError: status ? `HTTP ${status}` : "paired-delivery-held-or-unconfirmed",
       vscodeReachable: status !== 0,
     });
     return false;
@@ -842,7 +868,7 @@ if (IS_TOP) {
   // A token captured by an iframe (or another tab) reaches GM storage first:
   // sync right away instead of waiting for the next health check.
   try {
-    GM_addValueChangeListener(CAPTURE_STORE_KEY, () => void syncToVSCode(hasUnsentToken()));
+    GM_addValueChangeListener(CAPTURE_STORE_KEY, () => void syncToVSCode());
   } catch {
     /* the health check below syncs too */
   }

@@ -99,3 +99,12 @@ try {
     assert.equal(redirected,0);
   } finally {await new Promise<void>(r=>redirect.close(()=>r()));await new Promise<void>(r=>destination.close(()=>r()));}
 } finally {await new Promise<void>(r=>server.close(()=>r()));}
+
+import {parseExplicitPeerPairs,parseExplicitPeerEndpoints} from "../src/peerPairing.ts";
+assert.deepEqual(parseExplicitPeerPairs(undefined,"server"),[]);
+assert.deepEqual(parseExplicitPeerEndpoints(undefined,"server"),[]);
+assert.deepEqual(parseExplicitPeerPairs(JSON.stringify([receiverPair]),"server"),[receiverPair]);
+assert.throws(()=>parseExplicitPeerPairs(JSON.stringify([receiverPair]),"vscode"));
+assert.throws(()=>parseExplicitPeerPairs(JSON.stringify([receiverPair,{...receiverPair,remoteId:"another"}]),"server"));
+assert.deepEqual(parseExplicitPeerEndpoints(JSON.stringify([{port:51827,pair:puller}]),"server"),[{port:51827,pair:puller}]);
+assert.throws(()=>parseExplicitPeerEndpoints(JSON.stringify([{port:0,pair:puller}]),"server"));

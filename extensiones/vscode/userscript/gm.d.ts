@@ -16,6 +16,7 @@ declare function GM_registerMenuCommand(caption: string, onClick: () => void): n
 interface GmXhrResponse {
   readonly status: number;
   readonly responseText: string;
+  readonly finalUrl?: string;
 }
 
 declare function GM_xmlhttpRequest(details: {
@@ -24,6 +25,8 @@ declare function GM_xmlhttpRequest(details: {
   headers?: Record<string, string>;
   data?: string;
   timeout?: number;
+  redirect?: "error";
+  anonymous?: boolean;
   onload?: (response: GmXhrResponse) => void;
   onerror?: (response: unknown) => void;
   ontimeout?: () => void;

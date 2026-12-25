@@ -1,7 +1,5 @@
 import {
-  TOKEN_ENDPOINT_PATH,
   HEALTH_ENDPOINT_PATH,
-  SIGNOUT_ENDPOINT_PATH,
   TokenServerLocator,
   accountKind,
   isTokenUsable,
@@ -13,7 +11,7 @@ import {
   TOKEN_SERVER_PORT,
   isTokenServerHealth,
 } from "@m365copilot/core";
-import { fetchReceiver, postToAllReceivers } from "@/utils/receiver";
+import { fetchReceiver, postPairedReceivers } from "@/utils/receiver";
 import { ext } from "@/utils/api";
 import { registerHandlers } from "@/utils/messaging";
 import {
@@ -85,6 +83,11 @@ export default defineBackground(() => {
    * auto-renovador saber si hace falta reenviar (p. ej. porque VS Code arrancó
    * después de la captura) sin repetir POSTs a ciegas.
    */
+  let pairedSendActive=false;
+  const fingerprint=async(value:string):Promise<string>=>{
+    const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value));
+    return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,"0")).join("");
+  };
   async function sendProfileToVSCode(store: unknown): Promise<boolean> {
     if (await getStorage("paused")) return false;
     const profile = buildProfile(store);
@@ -98,6 +101,8 @@ export default defineBackground(() => {
       return false;
     }
 
+    if(pairedSendActive)return false;
+    pairedSendActive=true;
     try {
       // El cuerpo es el perfil + los ajustes de la extensión: el backend los
       // aplica (hoy VS Code ignora la clave `settings`; un servidor nuevo la lee).
@@ -105,18 +110,28 @@ export default defineBackground(() => {
       // Fan-out: el token se envía a TODOS los receptores configurados (p.
       // ej. VS Code en 51827 y m365-copilot-server en 51829), no sólo al
       // primero que responda.
-      const response = await postToAllReceivers(await effectivePorts(settings.receiver.ports), TOKEN_ENDPOINT_PATH, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildTokenPayload(profile, settings)),
-      });
-
-      if (response === null) {
-        throw new Error("no receiver answered on any configured port");
+      const peers=await getStorage("pairedReceivers");
+      if(!Array.isArray(peers)||!peers.length)throw new Error("Explicit receiver pairing required; credential delivery held.");
+      const tokenHash=await fingerprint(profile.accessToken);
+      const current=await getStorage("pairedDelivery");
+      const journal=current?.tokenHash===tokenHash?current:{tokenHash,receipts:{}};
+      const ids=await Promise.all(peers.map(peer=>fingerprint(JSON.stringify([peer.port,peer.pair.localId,peer.pair.remoteId,peer.pair.keyHex]))));
+      const fresh=peers.map((peer,index)=>({peer,id:ids[index]!})).filter(({id})=>!journal.receipts[id]);
+      // Persist an at-most-once reservation BEFORE transport; a service
+      // worker crash or lost ACK leaves "started", never an automatic replay.
+      for(const {id} of fresh)journal.receipts[id]="started";
+      await setStorage("pairedDelivery",journal);
+      const stored=await getStorage("pairedDelivery");
+      if(stored?.tokenHash!==tokenHash||fresh.some(({id})=>stored.receipts[id]!=="started"))
+        throw new Error("Could not verify pairing delivery reservation; no send.");
+      if(fresh.length){
+        const replies=await postPairedReceivers(fresh.map(x=>x.peer),"push",JSON.stringify(buildTokenPayload(profile,settings)));
+        for(const [index,receipt] of replies.entries())journal.receipts[fresh[index]!.id]=receipt.status;
+        await setStorage("pairedDelivery",journal);
       }
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-      }
+      const verified=await getStorage("pairedDelivery");
+      if(verified?.tokenHash!==tokenHash||ids.some(id=>verified.receipts[id]!=="confirmed"))
+        throw new Error("Not every explicit receiver confirmed delivery. Do not replay unresolved receipts.");
 
       logger.info("Profile sent to VS Code successfully");
       await setStorage("lastSyncedAt", new Date().toISOString());
@@ -132,7 +147,7 @@ export default defineBackground(() => {
       // auto-renovador reintentará en el siguiente latido.
       await patchStorage("syncState", { lastError: message });
       return false;
-    }
+    } finally { pairedSendActive=false; }
   }
 
   // ¿Está el servidor local de VS Code escuchando?
@@ -206,9 +221,9 @@ export default defineBackground(() => {
 
   /** Id del cierre de sesión que VS Code tiene pendiente, si hay alguno. */
   async function pendingSignOutId(): Promise<string | null> {
-    const health = await readHealth();
-    const id = health?.pendingSignOut?.id;
-    return typeof id === "string" && id ? id : null;
+    // Public health cannot cause a sign-out. Reverse authenticated control
+    // remains deliberately held.
+    return null;
   }
 
   /**
@@ -219,12 +234,10 @@ export default defineBackground(() => {
    */
   async function reportSignOutToVSCode(id: string | null, report: HardResetReport): Promise<void> {
     try {
-      const settings = await getStorage("settings");
-      await postToAllReceivers(await effectivePorts(settings.receiver.ports), SIGNOUT_ENDPOINT_PATH, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, report }),
-      });
+      const peers=await getStorage("pairedReceivers");
+      const receipts=await postPairedReceivers(peers,"signout",JSON.stringify({id,report}));
+      if(receipts.some(receipt=>receipt.status!=="confirmed"))
+        logger.warn("Not every explicitly paired receiver confirmed sign-out; do not replay.");
     } catch (err) {
       logger.debug("VS Code no recogió el aviso de cierre de sesión:", err);
     }

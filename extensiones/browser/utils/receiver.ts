@@ -64,3 +64,36 @@ export async function postToAllReceivers(
   );
   return firstResponse;
 }
+
+import {pairedExchange,pairedHttpTransport,type PeerPair,type PairOperation,type PeerTransport} from "@m365copilot/core";
+
+export interface PairedReceiverEndpoint {readonly port:number;readonly pair:PeerPair}
+export type PairDeliveryStatus="confirmed"|"rejected"|"unknown";
+export interface PairDeliveryReceipt {readonly port:number;readonly status:PairDeliveryStatus}
+type Exchange=(pair:PeerPair,op:PairOperation,body:string,transport:PeerTransport)=>Promise<string>;
+
+/** Explicit pairs only. Never use discovery or another peer's acknowledgement. */
+export async function postPairedReceivers(
+  peers:readonly PairedReceiverEndpoint[],op:"push"|"signout",body:string,
+  exchange:Exchange=pairedExchange,
+):Promise<PairDeliveryReceipt[]>{
+  if(!Array.isArray(peers)||peers.length>16)throw new Error("Invalid paired receivers");
+  const ports=new Set<number>();
+  const keys=new Set<string>();
+  for(const endpoint of peers){
+    if(!endpoint||!endpoint.pair||endpoint.pair.localRole!=="browser"||
+       !["server","vscode"].includes(endpoint.pair.remoteRole)||
+       !Number.isInteger(endpoint.port)||endpoint.port<1||endpoint.port>65535||
+       ports.has(endpoint.port)||keys.has(endpoint.pair.keyHex))
+      throw new Error("Invalid or duplicate explicit receiver pair");
+    ports.add(endpoint.port);keys.add(endpoint.pair.keyHex);
+  }
+  return Promise.all(peers.map(async ({port,pair}):Promise<PairDeliveryReceipt>=>{
+    try{
+      const response=JSON.parse(await exchange(pair,op,body,pairedHttpTransport(port)));
+      return {port,status:response?.status===200&&response?.body?.success===true?"confirmed":"rejected"};
+    }catch(error){
+      return {port,status:error instanceof Error&&/confirmation missing/i.test(error.message)?"unknown":"rejected"};
+    }
+  }));
+}

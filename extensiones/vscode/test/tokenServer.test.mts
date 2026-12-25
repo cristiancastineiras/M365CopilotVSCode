@@ -115,6 +115,25 @@ await test("GET /health still works and unknown paths 404", async () => {
   });
 });
 
+await test("paired mode refuses raw token reads and authenticates a configured pull peer", async () => {
+  const port=await freePort();
+  (globalThis as {__vscodeConfig?:unknown}).__vscodeConfig={m365copilot:{"tokenServer.ports":[port]}};
+  const {pairedExchange,pairedHttpTransport}=await import("@m365copilot/core");
+  const caller={localId:"server-pull",remoteId:"vscode-pull",localRole:"server",remoteRole:"vscode",keyHex:"ab".repeat(32)} as const;
+  const receiver={localId:caller.remoteId,remoteId:caller.localId,localRole:caller.remoteRole,remoteRole:caller.localRole,keyHex:caller.keyHex};
+  const server=new TokenAutoRefreshServer(fakeStore(profile),undefined,undefined,[receiver]);
+  server.start();
+  try{
+    await new Promise(r=>setTimeout(r,150));
+    const raw=await get(port,"/token");
+    assert.equal(raw.status,403);
+    assert.equal(raw.body.includes(profile.accessToken),false);
+    const result=JSON.parse(await pairedExchange(caller,"pull","",pairedHttpTransport(port)));
+    assert.equal(result.accessToken,profile.accessToken);
+    await assert.rejects(()=>pairedExchange({...caller,keyHex:"cd".repeat(32)},"pull","",pairedHttpTransport(port)));
+  }finally{server.dispose();delete (globalThis as {__vscodeConfig?:unknown}).__vscodeConfig;}
+});
+
 if (failed > 0) {
   console.error(`${failed} failed`);
   process.exit(1);

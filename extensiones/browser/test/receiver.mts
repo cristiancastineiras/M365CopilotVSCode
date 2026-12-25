@@ -71,3 +71,13 @@ const realFetch = globalThis.fetch;
 
 globalThis.fetch = realFetch;
 console.log("\nAll tests passed.");
+
+const {postPairedReceivers}=await import("../utils/receiver.ts");
+const peer={localId:"browser",remoteId:"server",localRole:"browser",remoteRole:"server",keyHex:"aa".repeat(32)} as const;
+let dispatched=0;
+const receipts=await postPairedReceivers([{port:51829,pair:peer},{port:51827,pair:{...peer,remoteId:"vscode",remoteRole:"vscode",keyHex:"bb".repeat(32)}}],"push","synthetic",
+  async(pair,op,body)=>{dispatched++;assert.equal(op,"push");assert.equal(body,"synthetic");if(pair.remoteId==="vscode")throw new Error("Peer delivery confirmation missing; outcome unknown. Do not replay.");return JSON.stringify({status:200,body:{success:true}});});
+assert.equal(dispatched,2);
+assert.deepEqual(receipts.map(r=>r.status),["confirmed","unknown"]);
+assert.deepEqual(await postPairedReceivers([],"push","synthetic",async()=>{throw new Error("unpaired send");}),[]);
+console.log("paired fanout retains individual acknowledgements");
