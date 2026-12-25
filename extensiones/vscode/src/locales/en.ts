@@ -210,6 +210,7 @@ export const en = {
   "menu.models": "Models: update and list",
   "log.modelsMenu": "your account’s model menu loaded: {0} models",
   "log.modelsMenuFailed": "your account’s model menu not loaded ({0}); using the last list",
+  "log.modelsStateFailed": "could not update the model picker state ({0})",
 
   // ------------------------------------------------------------ provider
   "provider.noToken": "There is no M365 Copilot token. Run “M365 Copilot: Paste profile or token”.",

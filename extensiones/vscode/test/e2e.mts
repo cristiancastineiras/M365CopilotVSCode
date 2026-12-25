@@ -3105,13 +3105,15 @@ async function testQuotaAndLicense() {
     send({ type: 2, invocationId: "0", item: { result: value } });
     send({ type: 3, invocationId: "0" });
   };
+  const profile = makeProfile(server.port);
   const flagged: { tone: string; available: boolean; reason?: string; until?: number }[] = [];
-  onModelOutcome((tone, available, reason, until) =>
-    flagged.push({ tone, available, reason, until }),
-  );
+  onModelOutcome((tone, available, reason, until, source) => {
+    assert.equal(source, profile);
+    flagged.push({ tone, available, reason, until });
+  });
   const turn = (tone: string | null) =>
     streamCopilotTurnWithRetry({
-      profile: makeProfile(server.port),
+      profile,
       endpointBase: mockBase(server.port),
       prompt: "PROMPT",
       tone,
