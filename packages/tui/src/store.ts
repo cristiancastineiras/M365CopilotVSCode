@@ -28,7 +28,7 @@ import {
   TOKEN_SERVER_PORT,
   type CopilotProfile,
 } from "@m365copilot/core";
-import { parsePastedProfile } from "@m365copilot/core/bizchat";
+import { listenOnTokenServerPort, parsePastedProfile } from "@m365copilot/core/bizchat";
 import type { LanguageSetting } from "./i18n";
 
 /** Where the token and the settings live when `--config-dir` does not say otherwise. */
@@ -188,6 +188,7 @@ function respond(res: http.ServerResponse, status: number, payload?: unknown): v
 export class TokenReceiver {
   private server: http.Server | null = null;
   private current: ReceiverState = "off";
+  private listeningPort: number = TOKEN_SERVER_PORT;
 
   constructor(
     private readonly store: TuiStore,
@@ -198,27 +199,28 @@ export class TokenReceiver {
     return this.current;
   }
 
-  start(): Promise<ReceiverState> {
-    if (this.server) return Promise.resolve(this.current);
-    return new Promise((resolve) => {
-      let settled = false;
-      const settle = (state: ReceiverState): void => {
-        if (settled) return;
-        settled = true;
-        this.current = state;
-        resolve(state);
-      };
-      const server = http.createServer((req, res) => this.handle(req, res));
-      server.on("error", (error: NodeJS.ErrnoException) => {
-        if (settled) return;
-        server.close();
-        settle(error.code === "EADDRINUSE" ? "busy" : "off");
-      });
-      server.listen(TOKEN_SERVER_PORT, TOKEN_SERVER_HOST, () => {
-        this.server = server;
-        settle("listening");
-      });
-    });
+  /**
+   * The port it listens on: the usual one, or a fallback when that one is
+   * reserved or taken on this machine (the browser side finds it by itself).
+   */
+  get port(): number {
+    return this.listeningPort;
+  }
+
+  async start(): Promise<ReceiverState> {
+    if (this.server) return this.current;
+    const server = http.createServer((req, res) => this.handle(req, res));
+    const result = await listenOnTokenServerPort(server, { host: TOKEN_SERVER_HOST });
+    if (result.state === "listening") {
+      // Errors after this point must not take the whole chat down.
+      server.on("error", () => {});
+      this.server = server;
+      this.listeningPort = result.port;
+      this.current = "listening";
+    } else {
+      this.current = result.state === "owned" ? "busy" : "off";
+    }
+    return this.current;
   }
 
   stop(): void {

@@ -173,6 +173,11 @@ async function closeTab(tabId: number): Promise<void> {
  * Devuelve la decisión para poder afirmar sobre ella en el popup y en el log.
  */
 export async function runRefreshCycle(): Promise<RefreshDecision> {
+  if (await getStorage("paused")) {
+    await setBadge("⏸", "#8a8886");
+    return { action: "none", reason: "extension paused" };
+  }
+
   // 0. ¿VS Code ha pedido cerrar la sesión? Va primero: no tiene sentido
   //    renovar un token que estamos a punto de tirar. Aislado porque el
   //    servidor local puede no estar escuchando, y eso no es un fallo.

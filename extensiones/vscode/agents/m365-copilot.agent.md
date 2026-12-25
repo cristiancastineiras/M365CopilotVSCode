@@ -2,7 +2,7 @@
 name: "M365 Copilot"
 description: "Works on your code with Microsoft 365 Copilot: explains, fixes, documents and tests it, and answers about your workspace."
 argument-hint: "Ask about your code, or start with /m365-explain, /m365-fix, /m365-doc, /m365-tests or /m365-terminal"
-model: "M365 Copilot (Auto) (m365copilot)"
+model: "m365copilot/m365-copilot-auto"
 ---
 
 I'm writing to you from the chat in my editor (VS Code), where I work with you as the M365 Copilot agent. Let's go through each request step by step:

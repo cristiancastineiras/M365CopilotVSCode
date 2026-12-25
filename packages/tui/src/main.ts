@@ -15,7 +15,6 @@
 import * as fs from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
-import { TOKEN_SERVER_PORT } from "@m365copilot/core";
 import { ModelMenu } from "./catalog";
 import {
   accountTier,
@@ -385,7 +384,7 @@ class TuiApp {
       if (!this.onboarded) {
         this.onboarded = true;
         this.ui.notice("info", t("tui.onboarding.title"));
-        this.ui.notice("info", t("tui.onboarding.body", TOKEN_SERVER_PORT));
+        this.ui.notice("info", t("tui.onboarding.body", this.receiver.port));
       }
       // The onboarding prompt, one paste at a time.
       // eslint-disable-next-line no-await-in-loop
@@ -636,8 +635,8 @@ class TuiApp {
     parts.push(this.web ? t("tui.status.web.on") : t("tui.status.web.off"));
     parts.push(
       this.receiver.status === "listening"
-        ? t("tui.status.receiver", TOKEN_SERVER_PORT)
-        : t("tui.status.receiverOff", TOKEN_SERVER_PORT),
+        ? t("tui.status.receiver", this.receiver.port)
+        : t("tui.status.receiverOff", this.receiver.port),
     );
     return parts.join(" · ");
   }

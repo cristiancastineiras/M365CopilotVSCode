@@ -7,10 +7,17 @@ import {
   SIGNOUT_ENDPOINT_PATH,
   TOKEN_ENDPOINT_PATH,
   TOKEN_SERVER_HOST,
+  TOKEN_SERVER_PORT,
   sanitizeTokenServerPorts,
   type SignOutReport,
 } from "@m365copilot/core";
-import { type CopilotProfile, debug, isDeepDebug, log } from "@m365copilot/core/bizchat";
+import {
+  type CopilotProfile,
+  debug,
+  isDeepDebug,
+  listenOnTokenServerPort,
+  log,
+} from "@m365copilot/core/bizchat";
 import type { ProfileStore } from "./secrets";
 import { t } from "./i18n";
 
@@ -287,6 +294,28 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
       respond(res, 404);
     };
 
+    if (ports.length === 1 && ports[0] === TOKEN_SERVER_PORT) {
+      const server = http.createServer(handler);
+      this.servers.push(server);
+      void listenOnTokenServerPort(server).then(result => {
+        if (!this.servers.includes(server)) {
+          if (result.state === "listening") server.close();
+          return;
+        }
+        for (const skipped of result.skipped) log(t("log.server.portSkipped", skipped.port, skipped.code));
+        if (result.state === "listening") {
+          this.boundPorts.push(result.port);
+          server.on("error", error => log(t("log.server.error", error.message)));
+          log(t("log.server.listening", result.port));
+          if (result.skipped.length > 0) log(t("log.server.fallback", result.port));
+        } else if (result.state === "owned") {
+          log(t("log.server.portInUse", result.port));
+        } else {
+          log(t("log.server.noPort", ports.join(", ")));
+        }
+      });
+      return;
+    }
     for (const port of ports) {
       const server = http.createServer(handler);
       this.servers.push(server);
@@ -335,7 +364,7 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
   dispose(): void {
     this.signedOut.dispose();
     if (this.servers.length > 0) {
-      for (const server of this.servers) server.close();
+      for (const server of this.servers) if (server.listening) server.close();
       this.servers = [];
       this.boundPorts.length = 0;
       log(t("log.server.stopped"));

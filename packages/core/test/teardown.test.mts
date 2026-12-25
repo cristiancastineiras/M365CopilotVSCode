@@ -1994,7 +1994,24 @@ async function testAuthoritativeSnapshots() {
     await within(handle.teardown,5000,"snapshot teardown");
   } finally {server.close();}
 }
+async function testLegacyCrossMessageDuplicate() {
+  const msg = (messageId:string,text:string) => ({author:"bot",messageId,text});
+  const server = await startMockServer({reply:"end-of-request",stop:"ack",snapshotFrames:[
+    {messages:[msg("first","hello world")]},
+    {messages:[msg("copy","hello world")]},
+    {messages:[msg("copy","hello world plus")]},
+  ]});
+  let legacy="";
+  try {
+    await within(streamCopilotTurnWithRetry({
+      profile:makeProfile(server.port),endpointBase:mockBase(server.port),prompt:"PROMPT",tone:null,
+      signal:new AbortController().signal,callbacks:{onText:(delta)=>{legacy+=delta;}},
+    }),5000,"legacy duplicate turn");
+    assert.equal(legacy,"hello world plus");
+  } finally {server.close();}
+}
 const tests: Array<[string, () => Promise<void>]> = [
+  ["legacy cross-message repeated content is deduplicated",testLegacyCrossMessageDuplicate],
   ["authoritative snapshots replace edits and preserve separate messages",testAuthoritativeSnapshots],
   ["Nested tool schemas and quoted JSON array arguments", testStructuredToolCatalog],
   ["Disengaged requires exact empty completion, preserves error, and never retries", testDisengagedCompletion],

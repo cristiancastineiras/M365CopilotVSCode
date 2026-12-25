@@ -68,6 +68,11 @@ export interface StorageSchema {
   handledSignOutId: string | null;
   /** Ajustes de la extensión (ver utils/settings.ts); viajan en el POST /token. */
   settings: ExtensionSettings;
+  /**
+   * Pauses all extension activity: token capture, renewal, sync and
+   * sign-out polling. The extension stays installed but does nothing (#54).
+   */
+  paused: boolean;
 }
 
 const DEFAULTS: StorageSchema = {
@@ -82,6 +87,7 @@ const DEFAULTS: StorageSchema = {
   autoOpenTab: true,
   handledSignOutId: null,
   settings: DEFAULT_EXTENSION_SETTINGS,
+  paused: false,
 };
 
 const isStorageAvailable = (): boolean => Boolean(ext()?.storage?.local);

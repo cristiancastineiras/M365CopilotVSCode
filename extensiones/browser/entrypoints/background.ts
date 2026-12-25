@@ -2,6 +2,7 @@ import {
   TOKEN_ENDPOINT_PATH,
   HEALTH_ENDPOINT_PATH,
   SIGNOUT_ENDPOINT_PATH,
+  TokenServerLocator,
   accountKind,
   isTokenUsable,
   profileFromCapture,
@@ -9,6 +10,8 @@ import {
   supersedesCapture,
   tokenStamp,
   type CopilotProfile,
+  TOKEN_SERVER_PORT,
+  isTokenServerHealth,
 } from "@m365copilot/core";
 import { fetchReceiver, postToAllReceivers } from "@/utils/receiver";
 import { ext } from "@/utils/api";
@@ -33,11 +36,43 @@ import {
   setupTokenRefresher,
 } from "@/utils/tokenRefresher";
 
+/** How long a candidate port gets to answer `/health`. */
+const HEALTH_TIMEOUT_MS = 3000;
+
 /** `syncState.lastError` when the stored token had already expired (not sent). */
 const TOKEN_EXPIRED_SYNC_ERROR = "token-expired";
 
 export default defineBackground(() => {
   logger.info("M365 Copilot Background Script loaded", { id: ext().runtime.id });
+
+  /**
+   * Dónde escucha VS Code. No siempre es el puerto de siempre: si en ese
+   * equipo está reservado (Hyper-V, WSL2 o Docker en Windows), el servidor
+   * abre uno de reserva y aquí se le encuentra preguntando a `/health`.
+   */
+  const vscode = new TokenServerLocator(async (baseUrl) => {
+    // Con límite: en un puerto de reserva puede haber otro programa que acepte
+    // la conexión y no conteste nunca, y la búsqueda se quedaría esperándole.
+    const res = await fetch(`${baseUrl}${HEALTH_ENDPOINT_PATH}`, {
+      method: "GET",
+      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+    });
+    return res.ok ? await res.json() : null;
+  });
+
+  async function effectivePorts(ports: readonly number[]): Promise<number[]> {
+    if (!ports.includes(TOKEN_SERVER_PORT)) return [...ports];
+    // Prefer the configured historical port when it still belongs to M365.
+    try {
+      const res = await fetch("http://localhost:" + TOKEN_SERVER_PORT + HEALTH_ENDPOINT_PATH, {
+        signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
+      });
+      if (res.ok && isTokenServerHealth(await res.json())) return [...ports];
+    } catch { /* default port unavailable */ }
+    const health = await vscode.locate();
+    if (!health) return ports.filter(port => port !== TOKEN_SERVER_PORT);
+    return [...new Set(ports.map(port => port === TOKEN_SERVER_PORT ? vscode.port : port))];
+  }
 
   // Construye un perfil completo a partir del store crudo (misma forma que el userscript).
   function buildProfile(store: any): CopilotProfile | null {
@@ -51,6 +86,7 @@ export default defineBackground(() => {
    * después de la captura) sin repetir POSTs a ciegas.
    */
   async function sendProfileToVSCode(store: unknown): Promise<boolean> {
+    if (await getStorage("paused")) return false;
     const profile = buildProfile(store);
     if (!profile) return false;
 
@@ -69,7 +105,7 @@ export default defineBackground(() => {
       // Fan-out: el token se envía a TODOS los receptores configurados (p.
       // ej. VS Code en 51827 y m365-copilot-server en 51829), no sólo al
       // primero que responda.
-      const response = await postToAllReceivers(settings.receiver.ports, TOKEN_ENDPOINT_PATH, {
+      const response = await postToAllReceivers(await effectivePorts(settings.receiver.ports), TOKEN_ENDPOINT_PATH, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(buildTokenPayload(profile, settings)),
@@ -133,7 +169,7 @@ export default defineBackground(() => {
   } | null> {
     try {
       const settings = await getStorage("settings");
-      for (const port of settings.receiver.ports) {
+      for (const port of await effectivePorts(settings.receiver.ports)) {
         try {
           const res = await fetchReceiver([port], "/status", { method: "GET" });
           if (res === null || !res.ok) continue;
@@ -160,7 +196,7 @@ export default defineBackground(() => {
   async function readHealth(): Promise<Health | null> {
     try {
       const settings = await getStorage("settings");
-      const res = await fetchReceiver(settings.receiver.ports, HEALTH_ENDPOINT_PATH, { method: "GET" });
+      const res = await fetchReceiver(await effectivePorts(settings.receiver.ports), HEALTH_ENDPOINT_PATH, { method: "GET" });
       if (res === null || !res.ok) return null;
       return (await res.json()) as Health;
     } catch {
@@ -184,7 +220,7 @@ export default defineBackground(() => {
   async function reportSignOutToVSCode(id: string | null, report: HardResetReport): Promise<void> {
     try {
       const settings = await getStorage("settings");
-      await postToAllReceivers(settings.receiver.ports, SIGNOUT_ENDPOINT_PATH, {
+      await postToAllReceivers(await effectivePorts(settings.receiver.ports), SIGNOUT_ENDPOINT_PATH, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, report }),
@@ -261,6 +297,7 @@ export default defineBackground(() => {
         refreshState: await getStorage("refreshState"),
         syncState: await getStorage("syncState"),
         autoOpenTab: await getStorage("autoOpenTab"),
+        paused: await getStorage("paused"),
       };
     },
 
@@ -274,6 +311,12 @@ export default defineBackground(() => {
       return { autoOpenTab: Boolean(enabled) };
     },
 
+    SET_PAUSED: async (paused: boolean) => {
+      await setStorage("paused", Boolean(paused));
+      logger.info(paused ? "Extension paused by user" : "Extension resumed by user");
+      return { paused: Boolean(paused) };
+    },
+
     CHECK_VSCODE: async () => {
       const connected = await isVSCodeReachable();
       return { connected };
@@ -284,6 +327,7 @@ export default defineBackground(() => {
     },
 
     PROFILE_UPDATED: async (data: any) => {
+      if (await getStorage("paused")) return { status: "ok" as const };
       const previous = await getStorage("currentProfile");
       if (!supersedesCapture(previous, data)) {
         logger.debug("Un frame publicó una captura que no mejora la guardada; se ignora");

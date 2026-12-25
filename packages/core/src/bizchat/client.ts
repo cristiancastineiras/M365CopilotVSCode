@@ -1146,6 +1146,9 @@ export async function streamCopilotTurn(options: {
   let currentMessageId = NO_MESSAGE_ID;
   let sawMessageSnapshot = false;
   let totalEmittedChars = 0;
+  // All text emitted so far, concatenated — used to detect when a new
+  // messageId carries text that was already shown under another id (#53).
+  let allEmittedText = "";
 
   let repetitionGuard = new RunawayRepetitionGuard();
 
@@ -1301,7 +1304,10 @@ export async function streamCopilotTurn(options: {
       }
       firstTextAt ??= Date.now();
       if (snapshot !== undefined) callbacks.onTextSnapshot!(snapshot);
-      else callbacks.onText(text);
+      else {
+        allEmittedText += text;
+        callbacks.onText(text);
+      }
     };
 
     /** `early`: the caller ended the turn (stopSignal) — the server is told to stop. */
@@ -1654,9 +1660,16 @@ export async function streamCopilotTurn(options: {
               // First time we see THIS message: it's new (even if other
               // messages earlier in the turn already streamed via
               // deltas) — emit its text in full, not just a suffix.
+              // Guard: if the text was already emitted under a previous
+              // messageId (BizChat sometimes resends the same content
+              // with a different id), skip the duplicate portion (#53).
+              const duplicate =
+                !callbacks.onTextSnapshot && text && allEmittedText.length > 0 && allEmittedText.endsWith(text);
               knownMessageText.set(id, text);
-              totalEmittedChars += text.length;
-              if (text) emit(text);
+              if (!duplicate) {
+                totalEmittedChars += text.length;
+                if (text) emit(text);
+              }
               return;
             }
             if (text.startsWith(known)) {
@@ -2640,14 +2653,20 @@ export async function fetchModelMenu(options: {
   const { profile } = options;
   const base =
     options.endpointBase ?? testEndpointBase ?? `${DEFAULT_ENDPOINT_HOST}${DEFAULT_ENDPOINT_PATH}`;
-  const url = `${base.replace(/^ws/i, "http").replace(/\/Chathub\/?$/i, "")}/getgptlist?request=${encodeURIComponent("{}")}`;
-  const menuFor = async (scenario: string): Promise<ModelEntry[]> => {
+  const baseUrl = `${base.replace(/^ws/i, "http").replace(/\/Chathub\/?$/i, "")}/getgptlist`;
+  const menuFor = async (scenario: {
+    scenario: string;
+    licenseType?: string;
+  }): Promise<ModelEntry[]> => {
+    const params = new URLSearchParams({ request: "{}" });
+    if (scenario.licenseType) params.set("licenseType", scenario.licenseType);
+    const url = `${baseUrl}?${params.toString()}`;
     const startedAt = Date.now();
-    debug("models", `→ GET getgptlist (${scenario})`, () => ({ url }));
+    debug("models", `→ GET getgptlist (${scenario.scenario})`, () => ({ url }));
     const response = await fetch(url, {
       headers: {
         Authorization: `Bearer ${profile.accessToken}`,
-        "X-Scenario": scenario,
+        "X-Scenario": scenario.scenario,
         Origin: profile.origin,
         Referer: `${profile.origin.replace(/\/$/, "")}/`,
         "User-Agent": profile.userAgent,
@@ -2665,14 +2684,14 @@ export async function fetchModelMenu(options: {
       /* not JSON: reported below */
     }
     if (!menu) throw new CopilotClientError(`getgptlist: no model menu (${truncate(body, 200)})`);
-    debug("models", `model menu (${scenario}): ${menu.length} models`, menu);
+    debug("models", `model menu (${scenario.scenario}): ${menu.length} models`, menu);
     return menu;
   };
-  const included = scenarioFor(profile, false).scenario;
-  const paid = scenarioFor(profile, true).scenario;
+  const included = scenarioFor(profile, false);
+  const paid = scenarioFor(profile, true);
   const [includedMenu, paidMenu] = await Promise.all([
     menuFor(included),
-    paid === included
+    paid.scenario === included.scenario && paid.licenseType === included.licenseType
       ? null
       : menuFor(paid).catch((error: unknown) => {
           debug(
