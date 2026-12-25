@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
 import { DEFAULT_EXTENSION_SETTINGS,sanitizeExtensionSettings } from "../utils/settings.ts";
 import { buildTokenPayload } from "../utils/syncPayload.ts";
 import { currentObservedGroups,observedModelGroups,lastObservedRequestTone } from "../utils/detectedModels.ts";
@@ -84,3 +85,18 @@ try {
   await assert.rejects(readCaptureCutoff(),/freshness state unavailable/);
 }finally{globals.chrome=originalChrome;}
 console.log("persistent local capture cutoff and verified reset clearing passed");
+
+// The view-level JSX contract: no technical account or model panel in the
+// main view, and the read-only details follow both Settings action buttons.
+const app=readFileSync(new URL("../entrypoints/popup/App.tsx",import.meta.url),"utf8");
+const panel=readFileSync(new URL("../entrypoints/popup/components/SettingsPanel.tsx",import.meta.url),"utf8");
+assert.equal(app.includes('t("row.account")'),false);
+assert.equal(app.includes('t("detected.title")'),false);
+const back=panel.indexOf('t("settings.close")');
+const account=panel.indexOf('t("row.account")');
+const detected=panel.indexOf('t("detected.title")');
+assert.ok(panel.indexOf('t(saved?"settings.saved":"settings.save")')<back);
+assert.ok(back>=0&&account>back&&detected>account);
+assert.ok(app.includes('profile.server?.capturedAt===profile.capturedAt&&profile.server?.usable'));
+assert.ok(panel.includes('detected.unknown')&&panel.includes('detected.readOnly'));
+console.log("read-only account and model details appear after Settings actions, not in main view");

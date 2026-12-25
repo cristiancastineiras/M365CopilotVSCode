@@ -429,3 +429,14 @@ body {
   font-size: 11px;
   line-height: 15px;
 }
+
+/* Read-only account and model observations belong below Settings actions. */
+.technical-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.technical-details ul {
+  padding-left: 20px;
+  overflow-wrap: anywhere;
+}

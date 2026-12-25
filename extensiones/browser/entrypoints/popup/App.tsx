@@ -227,7 +227,13 @@ export default function App() {
       </div>
 
       {showSettings ? (
-        <SettingsPanel onClose={() => setShowSettings(false)} />
+        <SettingsPanel
+          onClose={() => setShowSettings(false)}
+          kind={profile.kind}
+          modelDiscovery={profile.server?.capturedAt===profile.capturedAt&&profile.server?.usable
+            ? profile.server.modelDiscovery : []}
+          requestedTone={profile.requestedTone}
+        />
       ) : (
         <>
       <section className="hero">
@@ -239,17 +245,6 @@ export default function App() {
       </section>
 
       <dl className="list">
-        <StatusRow
-          label={t("row.account")}
-          tone={profile.kind ? "ok" : "neutral"}
-          value={t(
-            profile.kind === "personal"
-              ? "account.personal"
-              : profile.kind === "enterprise"
-                ? "account.enterprise"
-                : "account.none",
-          )}
-        />
         <StatusRow label={t("row.token")} tone={token.tone} value={token.label} />
         <StatusRow label={t("row.vscode")} tone={vsc.tone} value={vsc.label} />
         <StatusRow
@@ -260,19 +255,6 @@ export default function App() {
         <StatusRow label={t("row.renewal")} tone={renewal.tone} value={t(renewal.label)} />
       </dl>
 
-      <section className="panel" aria-label={t("detected.title")}>
-        <h2 className="panel-title">{t("detected.title")}</h2>
-        {profile.server?.capturedAt===profile.capturedAt&&profile.server?.usable&&profile.server.modelDiscovery.length>0
-          ? profile.server.modelDiscovery.map(group=><div key={group.lane} className="field">
-              <span className="label">{t(group.lane==="included"?"detected.included":"detected.paid")}</span>
-              <span className="hint">{group.source} · {group.scenario} · {new Date(group.observedAt).toLocaleString()}</span>
-              {group.selectors.length>0?<ul>{group.selectors.map(id=><li key={id}>{id}</li>)}</ul>
-                :<span className="hint">{t(`detected.status.${group.status}`)}</span>}
-            </div>)
-          : <p className="hint">{t("detected.unknown")}</p>}
-        {profile.requestedTone&&<p className="hint">{t("detected.requestTone",profile.requestedTone)}</p>}
-        <p className="hint">{t("detected.readOnly")}</p>
-      </section>
 
       {error && (
         <div className="message" role="alert">
