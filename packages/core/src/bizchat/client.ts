@@ -592,7 +592,16 @@ export class TurnSummary {
             value && typeof value === "object"
               ? (value as { remainingAllowance?: unknown }).remainingAllowance
               : undefined;
-          if (typeof left === "number") this.metering.set(key, left);
+          // Normalize observed counts only. A missing counter is not zero,
+          // and malformed newer observations must not retain a stale count.
+          if (!/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(key)) continue;
+          if (typeof left === "number" && Number.isSafeInteger(left) &&
+              left >= 0 && left <= 1_000_000) {
+            if (this.metering.has(key) || this.metering.size < 32)
+              this.metering.set(key, left);
+          } else {
+            this.metering.delete(key);
+          }
         }
       }
     }
@@ -2657,7 +2666,20 @@ const MODEL_MENU_TIMEOUT_MS = 10_000;
  * leaves just the included one. Throws when there is no menu; the caller keeps
  * the last one.
  */
+export interface ModelMenuObservation {
+  readonly source: "getgptlist";
+  readonly scenario: string;
+  readonly status: "success" | "empty" | "failed" | "not_applicable";
+  readonly observedAt: number;
+  readonly selectors: readonly string[];
+}
+export interface ModelMenuObservations {
+  readonly included: ModelMenuObservation;
+  readonly paid: ModelMenuObservation;
+}
+
 export async function fetchModelMenu(options: {
+  onObservations?: (observations: ModelMenuObservations) => void;
   profile: CopilotProfile;
   /** Like {@link streamCopilotTurn}'s: the tests' local mock. */
   endpointBase?: string;
@@ -2701,19 +2723,25 @@ export async function fetchModelMenu(options: {
   };
   const included = scenarioFor(profile, false);
   const paid = scenarioFor(profile, true);
-  const [includedMenu, paidMenu] = await Promise.all([
+  const sameScenario = paid.scenario === included.scenario && paid.licenseType === included.licenseType;
+  const [includedMenu, paidMenu] = await Promise.allSettled([
     menuFor(included),
-    paid.scenario === included.scenario && paid.licenseType === included.licenseType
-      ? null
-      : menuFor(paid).catch((error: unknown) => {
-          debug(
-            "models",
-            `paid menu not loaded: ${error instanceof Error ? error.message : error}`,
-          );
-          return null;
-        }),
+    sameScenario ? Promise.resolve(null) : menuFor(paid),
   ]);
-  return combineMenus(includedMenu, paidMenu);
+  const observation = (scenario: string, outcome: PromiseSettledResult<ModelEntry[] | null>): ModelMenuObservation => ({
+    source: "getgptlist", scenario, observedAt: Date.now(),
+    status: outcome.status === "rejected" ? "failed" :
+      outcome.value === null ? "not_applicable" : outcome.value.length ? "success" : "empty",
+    selectors: outcome.status === "fulfilled" ? (outcome.value ?? []).map(entry => entry.tone) : [],
+  });
+  options.onObservations?.({
+    included: observation(included.scenario, includedMenu),
+    paid: observation(paid.scenario, paidMenu),
+  });
+  // Preserve admission policy: a paid menu is not a substitute for a failed
+  // included lookup. Keep observation provenance independent of routing.
+  if (includedMenu.status === "rejected") throw includedMenu.reason;
+  return combineMenus(includedMenu.value ?? [], paidMenu.status === "fulfilled" ? paidMenu.value : null);
 }
 
 /**

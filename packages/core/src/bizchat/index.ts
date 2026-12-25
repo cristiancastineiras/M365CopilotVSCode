@@ -42,3 +42,4 @@ export {
   type CoreMessageKey,
   type Locale,
 } from "./i18n";
+export * from "./toolArguments";

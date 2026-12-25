@@ -31,10 +31,12 @@ export type TranscriptPart =
       readonly kind: "toolCall";
       readonly name: string;
       readonly input: string;
+      readonly callId?: string;
       /** The call as the model is asked to write it: seeing it so, it keeps writing it so. */
       readonly block?: string;
     }
-  | { readonly kind: "toolResult"; readonly name: string; readonly text: string };
+  | { readonly kind: "toolResult"; readonly name: string; readonly text: string;
+      readonly callId?: string; readonly correlation?: "matched" | "unmatched" };
 
 export interface TranscriptMessage {
   readonly role: "user" | "assistant";
@@ -193,18 +195,21 @@ export function renderTranscript(
   for (const [index, message] of messages.entries()) {
     const lines = message.parts.map((part) => {
       if (part.kind === "text") return part.text;
+      const id = part.callId !== undefined ? `call_id=${JSON.stringify(part.callId)}` : "";
       if (part.kind === "toolCall") {
-        return part.block
+        const rendered = part.block
           ? trimForContext(part.block, limits.maxToolCallInputChars)
           : t(
               "prompt.toolCall",
               part.name,
               trimForContext(part.input, limits.maxToolCallInputChars),
             );
+        return id ? `[prior tool call ${id}]\n${rendered}` : rendered;
       }
       const budget = budgets[resultIndex]!; // one budget per tool result, in order
       resultIndex += 1;
-      return t("prompt.toolResult", part.name, condenseToolResult(part.text, budget));
+      const rendered = t("prompt.toolResult", part.name, condenseToolResult(part.text, budget));
+      return id ? `[prior tool result ${id} correlation=${part.correlation ?? "unmatched"}]\n${rendered}` : rendered;
     });
     const text = lines.join("\n").trim();
     if (!text) continue;

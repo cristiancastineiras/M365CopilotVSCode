@@ -16,6 +16,7 @@ import {
   minutesUntilExpiry,
   buildToolCatalog,
   ToolCallDecoder,
+  type DecodedToolCall,
   type DuplicatePolicy,
 } from "@m365copilot/core/bizchat";
 
@@ -36,6 +37,7 @@ import { sourcesMarkdown } from "./webSearchPrompt";
 import { allModels, findModel, modelRegistry, toChatInformation, type TokenState } from "./models";
 import { unusableTokenMessage, type ProfileStore } from "./secrets";
 import { t } from "./i18n";
+import { confirmedToolRelease, validateOfferedCall } from "./toolRelease";
 
 /** Numbers each chat request in the deep trace (`chat#3`), so interleaved requests can be told apart. */
 let chatSeq = 0;
@@ -65,12 +67,16 @@ export class M365CopilotProvider implements vscode.LanguageModelChatProvider, vs
   private readonly storeListener: vscode.Disposable;
   /** The service refused a long message that a shorter one got past: keep to short ones. */
   private shortPromptsOnly = false;
+  private profileEpoch = 0;
 
   constructor(
     private readonly store: ProfileStore,
     private readonly projectContext?: ProjectContextSource,
   ) {
-    this.storeListener = store.onDidChange(() => this.changeEmitter.fire());
+    this.storeListener = store.onDidChange(() => {
+      this.profileEpoch++;
+      this.changeEmitter.fire();
+    });
   }
 
   /** Force Copilot Chat to re-query the model list. */
@@ -102,6 +108,7 @@ export class M365CopilotProvider implements vscode.LanguageModelChatProvider, vs
     token: vscode.CancellationToken,
   ): Promise<void> {
     const scope = `chat#${++chatSeq}`;
+    const profileEpoch = this.profileEpoch;
     const started = Date.now();
     debug(scope, `request received for ${model.id}`, () => ({
       model: { id: model.id, name: model.name, family: model.family },
@@ -140,6 +147,8 @@ export class M365CopilotProvider implements vscode.LanguageModelChatProvider, vs
     // proveedor, y no sólo con las siete herramientas de la extensión.
     const catalog = buildToolCatalog(options.tools, readToolSettings());
     const toolsRequired = options.toolMode === vscode.LanguageModelChatToolMode.Required;
+    if (toolsRequired && catalog.callable.size === 0)
+      throw userError("Required tool call has no callable offered tool.");
     // Without tools to call there is no text protocol to protect, so the
     // turn can go out the way the web app sends it: with web search (its
     // captured invocation, or the lean one with the search plugin).
@@ -239,6 +248,8 @@ export class M365CopilotProvider implements vscode.LanguageModelChatProvider, vs
       if (!hold) held.flush();
       let prose = "";
       let called = false;
+      let pendingCall: DecodedToolCall | undefined;
+      let teardown: Promise<void> | undefined;
       let remoteWork = false;
       const toolDecoder = new ToolCallDecoder(
         catalog.callable,
@@ -249,16 +260,14 @@ export class M365CopilotProvider implements vscode.LanguageModelChatProvider, vs
         (toolCall) => {
           called = true;
           held.flush();
-          log(t("log.toolCallRequested", toolCall.name));
-          debug(scope, `→ tool call to VS Code: ${toolCall.name}`, toolCall.input);
-          progress.report(
-            new vscode.LanguageModelToolCallPart(randomUUID(), toolCall.name, toolCall.input),
-          );
+          pendingCall = toolCall;
           finishTurn.abort();
         },
         catalog.fenced,
       );
       const run = (mode: TurnMode) => {
+        if (profileEpoch !== this.profileEpoch) throw userError("Copilot account changed; start a new turn.");
+        teardown = undefined;
         debug(scope, `starting the BizChat turn in "${mode}" mode`);
         return streamCopilotTurnWithRetry({
           profile,
@@ -267,6 +276,7 @@ export class M365CopilotProvider implements vscode.LanguageModelChatProvider, vs
           mode,
           signal: controller.signal,
           stopSignal: finishTurn.signal,
+          onTurnHandle: (handle) => { teardown = handle.teardown; },
           images,
           log,
           callbacks: {
@@ -289,6 +299,7 @@ export class M365CopilotProvider implements vscode.LanguageModelChatProvider, vs
           const retryable =
             webTurn && !emitted && !token.isCancellationRequested && isTurnRefusal(error);
           if (!retryable) throw error;
+          await confirmedToolRelease(teardown, controller.signal, () => {});
           log(t("log.webFallback", error instanceof Error ? error.message : String(error)));
           debug(
             scope,
@@ -300,9 +311,23 @@ export class M365CopilotProvider implements vscode.LanguageModelChatProvider, vs
       } catch (error) {
         // A reply that fails half-way still shows what had arrived.
         held.flush();
+        // Even a refusal must be proven ended before an enclosing retry.
+        await confirmedToolRelease(teardown, controller.signal, () => {});
         throw error;
       }
       toolDecoder.finish();
+      const call = pendingCall;
+      await confirmedToolRelease(teardown, controller.signal, () => {
+        if (profileEpoch !== this.profileEpoch)
+          throw userError("Copilot account changed; tool call withheld.");
+        if (toolsRequired && !call)
+          throw userError("Copilot did not produce the required tool call.");
+        if (call) {
+          log(t("log.toolCallRequested", call.name));
+          const validated = validateOfferedCall(call, options.tools ?? []);
+          progress.report(new vscode.LanguageModelToolCallPart(randomUUID(), validated.name, validated.input));
+        }
+      });
       return { held, prose, called, remoteWork };
     };
 

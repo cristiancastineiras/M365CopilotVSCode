@@ -149,9 +149,14 @@ function toTranscript(
   catalog?: ToolCatalog,
 ): TranscriptMessage[] {
   const callNames = new Map<string, string>();
+  const callCounts = new Map<string, number>();
+  const resultCounts = new Map<string, number>();
   for (const message of messages) {
     for (const part of message.content) {
-      if (part instanceof vscode.LanguageModelToolCallPart) callNames.set(part.callId, part.name);
+      const counts = part instanceof vscode.LanguageModelToolCallPart ? callCounts :
+        part instanceof vscode.LanguageModelToolResultPart ? resultCounts : null;
+      if (counts && (part instanceof vscode.LanguageModelToolCallPart || part instanceof vscode.LanguageModelToolResultPart))
+        counts.set(part.callId, (counts.get(part.callId) ?? 0) + 1);
     }
   }
   return messages.map((message) => ({
@@ -159,15 +164,21 @@ function toTranscript(
     parts: message.content.map((part): TranscriptPart => {
       if (part instanceof vscode.LanguageModelTextPart) return { kind: "text", text: part.value };
       if (part instanceof vscode.LanguageModelToolResultPart) {
+        const matched = callCounts.get(part.callId) === 1 && resultCounts.get(part.callId) === 1 &&
+          callNames.has(part.callId);
         return {
           kind: "toolResult",
-          name: callNames.get(part.callId) ?? part.callId,
+          name: matched ? callNames.get(part.callId)! : "unmatched tool result",
+          callId: part.callId,
+          correlation: matched ? "matched" : "unmatched",
           text: toolResultToText(part.content),
         };
       }
       if (part instanceof vscode.LanguageModelToolCallPart) {
+        callNames.set(part.callId, part.name);
         return {
           kind: "toolCall",
+          callId: part.callId,
           name: part.name,
           input: safeJson(part.input),
           block: catalog && renderCallFor(catalog, part.name, part.input),

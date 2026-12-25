@@ -3995,6 +3995,18 @@ function testOutputLimitNotice() {
 
 /** Deep debug: one summary line per turn (origin, scores, metering, result) and the model's sandbox work. */
 async function testTurnSummary() {
+  const invalid = new TurnSummary();
+  invalid.observe({ throttling: { metering: {
+    ValidZero: { remainingAllowance: 0 },
+    Negative: { remainingAllowance: -1 },
+    Infinity: { remainingAllowance: Infinity },
+    Fraction: { remainingAllowance: 0.25 },
+    Huge: { remainingAllowance: Number.MAX_SAFE_INTEGER },
+    "bad key": { remainingAllowance: 12 },
+  } } });
+  assert.deepEqual([...invalid.metering], [["ValidZero", 0]]);
+  invalid.observe({ throttling: { metering: { ValidZero: { remainingAllowance: -1 } } } });
+  assert.equal(invalid.metering.has("ValidZero"), false, "malformed new observation invalidates prior value");
   const summary = new TurnSummary();
   summary.observe({
     throttling: {
@@ -6771,7 +6783,16 @@ async function testModelMenuFetch() {
     );
     // No included menu: nothing (the caller keeps the last one).
     status.OfficeWebIncludedCopilot = 401;
-    await assert.rejects(load(), CopilotAuthError);
+    status.OfficeWebPaidCopilot = 200;
+    let observed: any;
+    await assert.rejects(() => fetchModelMenu({
+      profile, endpointBase: mockBase(server.port),
+      onObservations: value => { observed = value; },
+    }), CopilotAuthError);
+    assert.equal(observed.included.status, "failed");
+    assert.equal(observed.paid.status, "success");
+    assert.equal(observed.paid.scenario, "OfficeWebPaidCopilot");
+    assert.ok(observed.paid.selectors.includes("Gpt_61_Sol_Reasoning"));
     status.OfficeWebIncludedCopilot = 200;
     body = { gptList: [] };
     await assert.rejects(load(), /no model menu/);

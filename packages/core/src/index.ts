@@ -6,3 +6,4 @@ export * from "./capture";
 export * from "./sync";
 export * from "./signOut";
 export * from "./connectionArt";
+export * from "./peerPairing";
