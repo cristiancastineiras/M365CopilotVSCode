@@ -17,6 +17,18 @@
  * and the notification subscribe with {@link onThrottleChange}.
  */
 
+import { createHash } from "node:crypto";
+import type { CopilotProfile } from "../profile";
+
+/** Account scope is never an access token. Opaque profiles without stable
+ * identity use a token digest rather than merging unrelated accounts. */
+export function throttleAccountScope(profile?: CopilotProfile | null): string {
+  if (!profile) return "legacy-unscoped";
+  const { oid, tid, upn } = profile.claims ?? {};
+  const identity = oid ? ["oid", tid ?? "", oid] : upn ? ["upn", tid ?? "", upn.toLowerCase()] : ["opaque", profile.accessToken];
+  return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+}
+
 /** How long automatic requests stay paused after the last throttled turn. */
 export const THROTTLE_HOLD_MS = 75 * 60_000;
 
@@ -25,9 +37,10 @@ export interface ThrottleChange {
   readonly until: number | undefined;
   /** True only when the account just went from served to throttled. */
   readonly began: boolean;
+  readonly account: string;
 }
 
-let throttledUntil: number | undefined;
+const holds = new Map<string, number>();
 const listeners = new Set<(change: ThrottleChange) => void>();
 
 function notify(change: ThrottleChange): void {
@@ -41,26 +54,31 @@ function notify(change: ThrottleChange): void {
 }
 
 /** M365 just throttled a turn: hold automatic requests for {@link THROTTLE_HOLD_MS} from now. */
-export function noteThrottled(now = Date.now()): void {
-  const began = accountThrottledUntil(now) === undefined;
-  throttledUntil = now + THROTTLE_HOLD_MS;
-  notify({ until: throttledUntil, began });
+export function noteThrottled(now = Date.now(), profile?: CopilotProfile): void {
+  const account = throttleAccountScope(profile);
+  const began = accountThrottledUntil(now, profile) === undefined;
+  const until = now + THROTTLE_HOLD_MS;
+  holds.set(account, until);
+  notify({ account, until, began });
 }
 
 /** A turn was answered: whatever throttle there was has lifted. */
-export function noteServed(): void {
-  if (throttledUntil === undefined) return;
-  throttledUntil = undefined;
-  notify({ until: undefined, began: false });
+export function noteServed(profile?: CopilotProfile): void {
+  const account = throttleAccountScope(profile);
+  if (!holds.delete(account)) return;
+  notify({ account, until: undefined, began: false });
 }
 
 /** Until when automatic requests should wait (epoch ms), or undefined when the account is not throttled. */
-export function accountThrottledUntil(now = Date.now()): number | undefined {
-  if (throttledUntil !== undefined && throttledUntil <= now) {
-    throttledUntil = undefined;
-    notify({ until: undefined, began: false });
+export function accountThrottledUntil(now = Date.now(), profile?: CopilotProfile | null): number | undefined {
+  const account = throttleAccountScope(profile);
+  const until = holds.get(account);
+  if (until !== undefined && until <= now) {
+    holds.delete(account);
+    notify({ account, until: undefined, began: false });
+    return undefined;
   }
-  return throttledUntil;
+  return until;
 }
 
 /** Subscribe to changes; returns the unsubscribe function. */

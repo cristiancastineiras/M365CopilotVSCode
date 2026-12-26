@@ -7,9 +7,23 @@ import {
 } from "@m365copilot/core";
 import { ext } from "@/utils/api";
 import { sendMessage } from "@/utils/messaging";
+import {lastObservedRequestTone,type ObservedModelGroup} from "@/utils/detectedModels";
 import { getLocale, t, type MessageKey } from "@/utils/i18n";
 import { StatusRow, type Tone } from "./components/StatusRow";
 import { ConnectionArt } from "./components/ConnectionArt";
+
+import { SettingsPanel } from "./components/SettingsPanel";
+
+interface ServerStatus {
+  port: number;
+  configured: boolean;
+  usable: boolean;
+  rejected: boolean;
+  expiresInMinutes: number | null;
+  capturedAt: string | null;
+  modelDiscovery: ObservedModelGroup[];
+  modelDiscoverySource?:"live"|"cached"|null;
+}
 
 interface ProfileState {
   hasToken: boolean;
@@ -20,6 +34,9 @@ interface ProfileState {
   kind: AccountKind | null;
   /** VS Code contesta, pero no aceptó el último envío. */
   rejected: boolean;
+  /** Estado del perfil en el backend local (m365-copilot-server), si responde. */
+  server: ServerStatus | null;
+  requestedTone:string|null;
 }
 
 const EMPTY: ProfileState = {
@@ -29,6 +46,8 @@ const EMPTY: ProfileState = {
   refreshAction: null,
   kind: null,
   rejected: false,
+  server: null,
+  requestedTone:null,
 };
 
 /** Qué está haciendo el auto-renovador, en un par de palabras, y con qué color. */
@@ -54,6 +73,8 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   /** El cierre de sesión se confirma en el propio botón, sin diálogo nativo. */
   const [confirmSignOut, setConfirmSignOut] = useState(false);
+  /** Panel de ajustes (⚙): sustituye a la vista principal mientras está abierto. */
+  const [showSettings, setShowSettings] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -67,6 +88,8 @@ export default function App() {
         refreshAction: status.refreshState.lastAction,
         kind: status.accountKind,
         rejected: rejectedByVSCode(status.syncState.lastError),
+        server: await sendMessage("GET_SERVER_STATUS", undefined),
+        requestedTone:lastObservedRequestTone(store),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -125,6 +148,12 @@ export default function App() {
       window.close();
     });
 
+  const openDashboard = () =>
+    run(async () => {
+      await ext().tabs.create({ url: "http://127.0.0.1:51828/dashboard" });
+      window.close();
+    });
+
   /** Fuerza el ciclo de renovación ya, sin esperar al latido ni al backoff. */
   const renew = () =>
     run(async () => {
@@ -179,6 +208,7 @@ export default function App() {
   const vsc = rejected
     ? { tone: "bad" as const, label: t("vscode.rejected") }
     : vscodeStatus(vscode);
+  const serverStatus = serverRowStatus(profile.server);
   // Una cuenta personal no se renueva sola: el token nuevo llega cuando se chatea.
   const renewal: { label: MessageKey; tone: Tone } =
     profile.kind === "personal"
@@ -191,6 +221,29 @@ export default function App() {
 
   return (
     <main className="app">
+      <div className="topbar">
+        <button
+          className="icon-button"
+          title={t("settings.title")}
+          aria-label={t("settings.title")}
+          aria-pressed={showSettings}
+          onClick={() => setShowSettings((v) => !v)}
+        >
+          ⚙
+        </button>
+      </div>
+
+      {showSettings ? (
+        <SettingsPanel
+          onClose={() => setShowSettings(false)}
+          kind={profile.kind}
+          modelDiscovery={profile.server?.capturedAt===profile.capturedAt&&profile.server?.usable
+            ? profile.server.modelDiscovery : []}
+          modelDiscoverySource={profile.server?.modelDiscoverySource??null}
+          requestedTone={profile.requestedTone}
+        />
+      ) : (
+        <>
       <section className="hero">
         <ConnectionArt state={artState} />
         <h1 className="title" data-busy={hero.busy || undefined}>
@@ -200,21 +253,16 @@ export default function App() {
       </section>
 
       <dl className="list">
-        <StatusRow
-          label={t("row.account")}
-          tone={profile.kind ? "ok" : "neutral"}
-          value={t(
-            profile.kind === "personal"
-              ? "account.personal"
-              : profile.kind === "enterprise"
-                ? "account.enterprise"
-                : "account.none",
-          )}
-        />
         <StatusRow label={t("row.token")} tone={token.tone} value={token.label} />
         <StatusRow label={t("row.vscode")} tone={vsc.tone} value={vsc.label} />
+        <StatusRow
+          label={t("row.server")}
+          tone={serverStatus.tone}
+          value={serverStatus.label}
+        />
         <StatusRow label={t("row.renewal")} tone={renewal.tone} value={t(renewal.label)} />
       </dl>
+
 
       {error && (
         <div className="message" role="alert">
@@ -266,6 +314,9 @@ export default function App() {
       </div>
 
       <div className="actions">
+        <button className="button" disabled={busy} onClick={openDashboard}>
+          {t("button.openDashboard")}
+        </button>
         <button className="button subtle" disabled={busy} onClick={togglePause}>
           {t(paused ? "button.resume" : "button.pause")}
         </button>
@@ -290,6 +341,8 @@ export default function App() {
 
       {profile.capturedAt && (
         <footer className="footer">{t("footer.captured", relativeTime(profile.capturedAt))}</footer>
+      )}
+        </>
       )}
     </main>
   );
@@ -333,6 +386,21 @@ function vscodeStatus(vscode: VSCode): { tone: Tone; label: string } {
   if (vscode === "connected") return { tone: "ok", label: t("vscode.connected") };
   if (vscode === "disconnected") return { tone: "bad", label: t("vscode.disconnected") };
   return { tone: "neutral", label: t("vscode.checking") };
+}
+
+/**
+ * Fila del backend local (m365-copilot-server): distingue «el receptor
+ * responde» de «el servidor acepta el token ahora mismo», que es lo que de
+ * verdad importa — un token caducado deja el receptor «conectado» pero
+ * inservible.
+ */
+function serverRowStatus(server: ServerStatus | null): { tone: Tone; label: string } {
+  if (!server) return { tone: "neutral", label: t("server.none") };
+  if (server.rejected || (server.configured && !server.usable))
+    return { tone: "bad", label: t("server.rejected") };
+  if (!server.configured) return { tone: "warn", label: t("server.noProfile") };
+  const age = server.capturedAt ? ` · ${relativeTime(server.capturedAt)}` : "";
+  return { tone: "ok", label: t("server.ok", String(server.port)) + age };
 }
 
 /** Icono «ErrorCircle» al estilo Fluent, 16 px. */

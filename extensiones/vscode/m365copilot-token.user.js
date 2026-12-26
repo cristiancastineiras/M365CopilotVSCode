@@ -19,6 +19,7 @@
 // @match          https://copilot.com/*
 // @match          https://*.copilot.com/*
 // @grant          GM_getValue
+// @grant          GM_info
 // @grant          GM_setValue
 // @grant          GM_addValueChangeListener
 // @grant          GM_setClipboard
@@ -49,6 +50,34 @@
 	const TOKEN_SERVER_HOST = "localhost";
 	const TOKEN_SERVER_PORT = 51827;
 	const TOKEN_SERVER_URL = `http://${TOKEN_SERVER_HOST}:${TOKEN_SERVER_PORT}`;
+	/**
+	* Puertos por defecto del servidor local (el de la extensión de VS Code).
+	* El servidor puede escuchar en varios a la vez (ver
+	* `m365copilot.tokenServer.ports`); el primero es el contrato histórico.
+	*/
+	const DEFAULT_TOKEN_SERVER_PORTS = [TOKEN_SERVER_PORT];
+	/** Rango válido para un puerto local configurable y tope de la lista. */
+	const TOKEN_SERVER_PORT_MIN = 1024;
+	const TOKEN_SERVER_PORT_MAX = 65535;
+	const MAX_TOKEN_SERVER_PORTS = 8;
+	/**
+	* Normaliza una lista de puertos leída de cualquier sitio (settings de VS
+	* Code, ajustes de la extensión de navegador…): sólo enteros en rango, sin
+	* duplicados, con tope; si no queda ninguno válido cae en el contrato por
+	* defecto. Pura, para compartirla entre ambos lados.
+	*/
+	function sanitizeTokenServerPorts(value) {
+		if (!Array.isArray(value)) return [...DEFAULT_TOKEN_SERVER_PORTS];
+		const out = [];
+		for (const entry of value) {
+			const n = typeof entry === "string" ? Number(entry) : entry;
+			if (typeof n === "number" && Number.isInteger(n) && n >= TOKEN_SERVER_PORT_MIN && n <= TOKEN_SERVER_PORT_MAX && !out.includes(n)) {
+				out.push(n);
+				if (out.length >= MAX_TOKEN_SERVER_PORTS) break;
+			}
+		}
+		return out.length > 0 ? out : [...DEFAULT_TOKEN_SERVER_PORTS];
+	}
 	/**
 	* Puertos en los que puede escuchar el servidor local, por orden de
 	* preferencia: el de siempre y dos de reserva.
@@ -419,48 +448,6 @@
 	}
 
 //#endregion
-//#region \0@oxc-project+runtime@0.154.0/helpers/esm/typeof.js
-	function _typeof(o) {
-		"@babel/helpers - typeof";
-		return _typeof = "function" == typeof Symbol && "symbol" == typeof Symbol.iterator ? function(o) {
-			return typeof o;
-		} : function(o) {
-			return o && "function" == typeof Symbol && o.constructor === Symbol && o !== Symbol.prototype ? "symbol" : typeof o;
-		}, _typeof(o);
-	}
-
-//#endregion
-//#region \0@oxc-project+runtime@0.154.0/helpers/esm/toPrimitive.js
-	function toPrimitive(t, r) {
-		if ("object" != _typeof(t) || !t) return t;
-		var e = t[Symbol.toPrimitive];
-		if (void 0 !== e) {
-			var i = e.call(t, r || "default");
-			if ("object" != _typeof(i)) return i;
-			throw new TypeError("@@toPrimitive must return a primitive value.");
-		}
-		return ("string" === r ? String : Number)(t);
-	}
-
-//#endregion
-//#region \0@oxc-project+runtime@0.154.0/helpers/esm/toPropertyKey.js
-	function toPropertyKey(t) {
-		var i = toPrimitive(t, "string");
-		return "symbol" == _typeof(i) ? i : i + "";
-	}
-
-//#endregion
-//#region \0@oxc-project+runtime@0.154.0/helpers/esm/defineProperty.js
-	function _defineProperty(e, r, t) {
-		return (r = toPropertyKey(r)) in e ? Object.defineProperty(e, r, {
-			value: t,
-			enumerable: !0,
-			configurable: !0,
-			writable: !0
-		}) : e[r] = t, e;
-	}
-
-//#endregion
 //#region ../../packages/core/dist/sync.js
 /**
 	* Lo que distingue al token guardado para saber si VS Code ya lo tiene: su
@@ -493,70 +480,6 @@
 		if (context.syncedTokenExp === null) return true;
 		if (context.currentTokenExp === null) return true;
 		return context.currentTokenExp !== context.syncedTokenExp;
-	}
-	/**
-	* Dónde está escuchando el servidor local de VS Code. Compartido por el
-	* background de la extensión de navegador y por el userscript.
-	*
-	* El servidor usa el primer puerto de `TOKEN_SERVER_PORTS` que consigue abrir,
-	* así que el navegador no puede darlo por sabido: empieza por el de siempre y,
-	* cuando ahí no contesta nadie, pregunta a `/health` en todos a la vez y se
-	* queda con el que responda como uno de los nuestros. El token sólo se envía a
-	* un puerto de reserva después de esa comprobación.
-	*
-	* Sin dependencias del entorno: quien lo usa aporta cómo leer `/health`
-	* (`fetch` en la extensión, `GM_xmlhttpRequest` en el userscript).
-	*/
-	var TokenServerLocator = class {
-		/**
-		* @param readHealth lee `/health` en esa URL base y devuelve el JSON, o
-		* null (o un rechazo) si ahí no contesta nadie.
-		*/
-		constructor(readHealth, ports = TOKEN_SERVER_PORTS) {
-			_defineProperty(this, "readHealth", void 0);
-			_defineProperty(this, "ports", void 0);
-			_defineProperty(this, "current", TOKEN_SERVER_PORT);
-			this.readHealth = readHealth;
-			this.ports = ports;
-		}
-		/** Puerto donde contestó por última vez (el de siempre hasta entonces). */
-		get port() {
-			return this.current;
-		}
-		/** URL base a la que enviar ahora. */
-		get url() {
-			return tokenServerUrl(this.current);
-		}
-		/**
-		* Busca el servidor en todos los puertos a la vez y recuerda dónde está.
-		* Devuelve su `/health`, o null si no escucha en ninguno (y entonces no
-		* cambia de puerto: lo normal es que VS Code esté cerrado).
-		*/
-		async locate() {
-			const found = await firstFound(this.ports.map(async (port) => {
-				const health = await this.readHealth(tokenServerUrl(port));
-				return isTokenServerHealth(health) ? {
-					port,
-					health
-				} : null;
-			}));
-			if (!found) return null;
-			this.current = found.port;
-			return found.health;
-		}
-	};
-	/** La primera promesa que da un valor; null si ninguna lo da. */
-	function firstFound(attempts) {
-		return new Promise((resolve) => {
-			let pending = attempts.length;
-			if (pending === 0) resolve(null);
-			const settle = (value) => {
-				pending -= 1;
-				if (value !== null) resolve(value);
-				else if (pending === 0) resolve(null);
-			};
-			for (const attempt of attempts) attempt.then(settle, () => settle(null));
-		});
 	}
 
 //#endregion
@@ -791,6 +714,8 @@
 	*/
 	const SYNC_KEY = "m365copilot.sync.v1";
 	const UI_KEY = "m365copilot.ui.v1";
+	const RECEIVER_PORT_KEY = "m365copilot.receiverPorts.v1";
+	const MAX_UNCERTAIN_TOKENS = 128;
 	const HEALTH_EVERY_MS = 3e4;
 	const REQUEST_TIMEOUT_MS = 4e3;
 	/** Reload a hidden tab whose token expired at most this often (shared by all tabs). */
@@ -803,7 +728,8 @@
 		lastSyncedAt: null,
 		lastError: null,
 		vscodeReachable: null,
-		lastReloadAt: null
+		lastReloadAt: null,
+		uncertainTokenFingerprints: []
 	};
 	const PAGE = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
 	const IS_TOP = (() => {
@@ -858,6 +784,7 @@
 			renew: "Reload to renew",
 			menuShow: "Show panel",
 			menuSend: "Send token to VS Code now",
+			menuReceiver: "Configure local receiver ports",
 			menuAutoReloadOn: "Auto-renew: reload this tab when hidden and expired — currently ON",
 			menuAutoReloadOff: "Auto-renew: reload this tab when hidden and expired — currently OFF",
 			openM365: "Open M365 Copilot"
@@ -905,6 +832,7 @@
 			renew: "Recargar para renovar",
 			menuShow: "Mostrar el panel",
 			menuSend: "Enviar el token a VS Code ahora",
+			menuReceiver: "Configurar puertos del receptor local",
 			menuAutoReloadOn: "Auto-renovar: recargar esta pestaña oculta si caduca — ahora ACTIVADO",
 			menuAutoReloadOff: "Auto-renovar: recargar esta pestaña oculta si caduca — ahora DESACTIVADO",
 			openM365: "Abrir M365 Copilot"
@@ -935,10 +863,32 @@
 		minimized: false,
 		autoReload: true
 	});
-	const writeSync = (patch) => GM_setValue(SYNC_KEY, JSON.stringify({
-		...readSync(),
-		...patch
-	}));
+	function strictSync() {
+		const raw = GM_getValue(SYNC_KEY, void 0);
+		if (raw === void 0) return { ...EMPTY_SYNC };
+		if (typeof raw !== "string") throw new Error("Invalid credential sync state");
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid credential sync state");
+		const merged = {
+			...EMPTY_SYNC,
+			...parsed
+		};
+		if (!uncertainTokens(merged)) throw new Error("Invalid credential sync receipt");
+		return merged;
+	}
+	const writeSync = (patch) => {
+		try {
+			const merged = {
+				...strictSync(),
+				...patch
+			};
+			if (!uncertainTokens(merged)) return false;
+			GM_setValue(SYNC_KEY, JSON.stringify(merged));
+			return JSON.stringify(strictSync().uncertainTokenFingerprints) === JSON.stringify(merged.uncertainTokenFingerprints);
+		} catch {
+			return false;
+		}
+	};
 	const writeUi = (patch) => GM_setValue(UI_KEY, JSON.stringify({
 		...readUi(),
 		...patch
@@ -1073,52 +1023,99 @@
 		status: 0,
 		text: ""
 	};
-	function request(method, url, body) {
-		return new Promise((resolve) => {
+	/** Tampermonkey documents redirect:error from build 6180. Unsupported or
+	* unverifiable managers retain capture/copy but never auto-send a raw token.
+	* https://www.tampermonkey.net/documentation.php?q=GM_xmlhttpRequest */
+	function supportsRedirectDenial() {
+		if (typeof GM_info === "undefined" || GM_info.scriptHandler !== "Tampermonkey") return false;
+		const match = /^[0-9]+\.[0-9]+\.([0-9]+)$/.exec(GM_info.version);
+		return !!match && Number(match[1]) >= 6180;
+	}
+	function configuredReceiverPorts() {
+		try {
+			const ports = GM_getValue(RECEIVER_PORT_KEY, [...TOKEN_SERVER_PORTS]);
+			if (!Array.isArray(ports) || !ports.length || !ports.every((v) => typeof v === "number" && Number.isInteger(v) && v >= 1024 && v <= 65535)) return [];
+			return sanitizeTokenServerPorts(ports);
+		} catch {
+			return [];
+		}
+	}
+	function stillConfigured(url) {
+		return configuredReceiverPorts().some((port) => tokenServerUrl(port) === url);
+	}
+	/** Read-only health checks across configured fallback candidates, before
+	* the one credential POST. A health reply is compatibility, not identity. */
+	async function discoverReceiverUrl() {
+		for (const port of configuredReceiverPorts()) {
+			const url = tokenServerUrl(port);
+			const reply = await request("GET", `${url}${HEALTH_ENDPOINT_PATH}`);
 			try {
-				GM_xmlhttpRequest({
+				if (reply.status >= 200 && reply.status < 300 && isTokenServerHealth(JSON.parse(reply.text))) return url;
+			} catch {}
+		}
+		return null;
+	}
+	function request(method, url, body) {
+		if (method === "POST" && !supportsRedirectDenial()) return Promise.resolve(NO_REPLY);
+		return new Promise((resolve) => {
+			let settled = false;
+			let handle;
+			const finish = (reply) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(watchdog);
+				resolve(reply);
+			};
+			const watchdog = setTimeout(() => {
+				finish(NO_REPLY);
+				try {
+					handle?.abort?.();
+				} catch {}
+			}, REQUEST_TIMEOUT_MS);
+			try {
+				handle = GM_xmlhttpRequest({
 					method,
 					url,
 					headers: body ? { "Content-Type": "application/json" } : void 0,
 					data: body,
 					timeout: REQUEST_TIMEOUT_MS,
-					onload: (response) => resolve({
-						status: response.status,
-						text: response.responseText ?? ""
-					}),
-					onerror: () => resolve(NO_REPLY),
-					ontimeout: () => resolve(NO_REPLY)
+					redirect: "error",
+					anonymous: true,
+					onload: (response) => {
+						try {
+							if (!response.finalUrl || new URL(response.finalUrl).href !== new URL(url).href) {
+								finish(NO_REPLY);
+								return;
+							}
+							finish({
+								status: response.status,
+								text: response.responseText ?? ""
+							});
+						} catch {
+							finish(NO_REPLY);
+						}
+					},
+					onerror: () => finish(NO_REPLY),
+					ontimeout: () => finish(NO_REPLY),
+					onabort: () => finish(NO_REPLY)
 				});
 			} catch {
-				resolve(NO_REPLY);
+				finish(NO_REPLY);
 			}
 		});
 	}
-	/**
-	* Where VS Code listens. Not always the usual port: when that one is reserved
-	* on the machine (Hyper-V, WSL2 or Docker on Windows) the server opens a
-	* fallback one, and `/health` on each candidate says which.
-	*/
-	const server = new TokenServerLocator(async (baseUrl) => {
-		const reply = await request("GET", `${baseUrl}${HEALTH_ENDPOINT_PATH}`);
-		if (reply.status < 200 || reply.status >= 300) return null;
-		try {
-			return JSON.parse(reply.text);
-		} catch {
-			return null;
-		}
-	});
-	/**
-	* Posts the profile to VS Code. When nobody answers at the known port, looks
-	* for the server on the others and posts there; the token only goes to a
-	* fallback port that identified itself as VS Code.
-	*/
-	async function postProfile(body) {
-		const first = await request("POST", `${server.url}${TOKEN_ENDPOINT_PATH}`, body);
-		if (first.status !== 0) return first.status;
-		const tried = server.port;
-		if (!await server.locate() || server.port === tried) return 0;
-		return (await request("POST", `${server.url}${TOKEN_ENDPOINT_PATH}`, body)).status;
+	/** One owner-configured localhost receiver only; health never selects a
+	* different port and status 0 must not trigger a second POST. */
+	async function postProfile(url, body) {
+		return (await request("POST", `${url}${TOKEN_ENDPOINT_PATH}`, body)).status;
+	}
+	async function tokenFingerprint(token) {
+		const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+		return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+	}
+	function uncertainTokens(sync) {
+		const entries = sync.uncertainTokenFingerprints;
+		return Array.isArray(entries) && entries.length <= MAX_UNCERTAIN_TOKENS && entries.every((v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)) ? entries : null;
 	}
 	let syncing = false;
 	/**
@@ -1150,22 +1147,54 @@
 			lastSyncAttemptAt: sync.lastSyncAttemptAt,
 			now
 		})) return false;
-		syncing = true;
-		writeSync({ lastSyncAttemptAt: now });
-		try {
-			const status = await postProfile(JSON.stringify(profile));
-			if (status >= 200 && status < 300) {
-				writeSync({
-					syncedTokenExp: tokenStamp(store),
-					lastSyncedAt: Date.now(),
-					lastError: null,
-					vscodeReachable: true
-				});
-				return true;
-			}
+		if (!supportsRedirectDenial()) {
 			writeSync({
+				lastError: "local secure redirect protection unavailable",
+				vscodeReachable: false
+			});
+			return false;
+		}
+		syncing = true;
+		try {
+			const receiver = await discoverReceiverUrl();
+			if (!receiver) {
+				writeSync({
+					lastError: "unreachable",
+					vscodeReachable: false,
+					lastSyncAttemptAt: now
+				});
+				return false;
+			}
+			const fingerprint = await tokenFingerprint(profile.accessToken);
+			if (readStore().accessToken !== profile.accessToken || !stillConfigured(receiver)) return false;
+			const blocked = uncertainTokens(strictSync());
+			if (!blocked || blocked.length >= MAX_UNCERTAIN_TOKENS || blocked.includes(fingerprint)) return false;
+			if (!writeSync({
+				lastSyncAttemptAt: now,
+				uncertainTokenFingerprints: [...blocked, fingerprint]
+			})) return false;
+			if (!uncertainTokens(strictSync())?.includes(fingerprint) || !stillConfigured(receiver)) return false;
+			const status = await postProfile(receiver, JSON.stringify(profile));
+			const latest = uncertainTokens(strictSync());
+			if (!latest) return false;
+			const receipt = status >= 200 && status < 300 || status >= 400 && status < 500 && status !== 408 ? latest.filter((value) => value !== fingerprint) : latest;
+			if (status >= 200 && status < 300 && stillConfigured(receiver) && readStore().accessToken === profile.accessToken) return writeSync({
+				syncedTokenExp: tokenStamp(store),
+				lastSyncedAt: Date.now(),
+				lastError: null,
+				vscodeReachable: true,
+				uncertainTokenFingerprints: receipt
+			});
+			writeSync({
+				uncertainTokenFingerprints: receipt,
 				lastError: status ? `HTTP ${status}` : "unreachable",
 				vscodeReachable: status !== 0
+			});
+			return false;
+		} catch {
+			writeSync({
+				lastError: "unreachable",
+				vscodeReachable: false
 			});
 			return false;
 		} finally {
@@ -1173,7 +1202,7 @@
 		}
 	}
 	async function checkHealth() {
-		const reachable = await server.locate() !== null;
+		const reachable = await discoverReceiverUrl() !== null;
 		if (readSync().vscodeReachable !== reachable) writeSync({ vscodeReachable: reachable });
 		if (reachable) await syncToVSCode();
 	}
@@ -1420,6 +1449,20 @@ button:focus-visible { outline: 2px solid #242424; outline-offset: 1px; }
 		try {
 			GM_registerMenuCommand(T.menuShow, () => writeUi({ minimized: false }));
 			GM_registerMenuCommand(T.menuSend, () => void syncToVSCode(true));
+			GM_registerMenuCommand(T.menuReceiver, () => {
+				const input = window.prompt(T.menuReceiver, configuredReceiverPorts().join(", "));
+				if (input === null) return;
+				const ports = input.split(",").map((value) => value.trim()).filter(Boolean).map(Number);
+				if (!ports.every((port) => Number.isInteger(port) && port >= 1024 && port <= 65535)) return;
+				GM_setValue(RECEIVER_PORT_KEY, ports.length ? sanitizeTokenServerPorts(ports) : []);
+				writeSync({
+					syncedTokenExp: null,
+					lastSyncAttemptAt: null,
+					lastSyncedAt: null,
+					lastError: null,
+					vscodeReachable: null
+				});
+			});
 			GM_registerMenuCommand(readUi().autoReload ? T.menuAutoReloadOn : T.menuAutoReloadOff, () => writeUi({ autoReload: !readUi().autoReload }));
 			GM_registerMenuCommand(T.openM365, () => window.open(M365_CHAT_URL, "_blank"));
 		} catch {}

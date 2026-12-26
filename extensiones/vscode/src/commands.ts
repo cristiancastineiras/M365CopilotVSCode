@@ -258,8 +258,10 @@ export async function refreshModels(registry: ModelRegistry): Promise<void> {
     account: t("models.label.account"),
     custom: t("models.label.custom"),
   };
-  const picked = await vscode.window.showQuickPick(
-    registry.models.map((model) => {
+  const cancellation = new vscode.CancellationTokenSource();
+  const listener = registry.onDidChange(() => cancellation.cancel());
+  try {
+    const items = registry.models.map((model) => {
       const unavailable = registry.unavailability(model.tone);
       return {
         label: `${unavailable ? "$(warning) " : ""}${model.name}`,
@@ -269,17 +271,24 @@ export async function refreshModels(registry: ModelRegistry): Promise<void> {
           : sourceLabel[model.source],
         id: model.id,
       };
-    }),
-    {
-      title: t("models.title", registry.models.length),
-      placeHolder: t("models.placeholder"),
-      matchOnDescription: true,
-    },
-  );
-  if (picked)
-    await vscode.commands.executeCommand("workbench.action.chat.open", {
-      modelSelector: { vendor: "m365copilot", id: picked.id },
     });
+    const picked = await vscode.window.showQuickPick(
+      items,
+      {
+        title: t("models.title", items.length),
+        placeHolder: t("models.placeholder"),
+        matchOnDescription: true,
+      },
+      cancellation.token,
+    );
+    if (picked && !cancellation.token.isCancellationRequested)
+      await vscode.commands.executeCommand("workbench.action.chat.open", {
+        modelSelector: { vendor: "m365copilot", id: picked.id },
+      });
+  } finally {
+    listener.dispose();
+    cancellation.dispose();
+  }
 }
 
 export async function toggleInlineCompletions(): Promise<void> {

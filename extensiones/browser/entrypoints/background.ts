@@ -1,8 +1,4 @@
 import {
-  TOKEN_ENDPOINT_PATH,
-  HEALTH_ENDPOINT_PATH,
-  SIGNOUT_ENDPOINT_PATH,
-  TokenServerLocator,
   accountKind,
   isTokenUsable,
   profileFromCapture,
@@ -10,18 +6,26 @@ import {
   supersedesCapture,
   tokenStamp,
   type CopilotProfile,
-  type TokenServerHealth,
 } from "@m365copilot/core";
+import {CredentialDeliveryFence,localServerRequest,discoverLocalReceivers,postDiscoveredReceivers} from "@/utils/receiver";
 import { ext } from "@/utils/api";
 import { registerHandlers } from "@/utils/messaging";
 import {
   EMPTY_REFRESH_STATE,
-  EMPTY_SYNC_STATE,
-  getStorage,
+  getStorage, readCredentialSyncState, readCredentialSettings,
   patchStorage,
   setStorage,
+  clearCurrentProfileVerified,
+  readCaptureCutoff,
+  advanceLocalCaptureCutoff,
+  isFreshCapture,
+  profileFingerprint,
+  uncertainProfileFingerprints,
 } from "@/utils/storage";
 import { hardResetMicrosoftSession, type HardResetReport } from "@/utils/hardReset";
+
+import { buildTokenPayload } from "@/utils/syncPayload";
+import {currentObservedGroups,type ObservedModelGroup} from "@/utils/detectedModels";
 import { logger } from "@/utils/logger";
 import { t } from "@/utils/i18n";
 import {
@@ -32,45 +36,11 @@ import {
   setupTokenRefresher,
 } from "@/utils/tokenRefresher";
 
-/** How long a candidate port gets to answer `/health`. */
-const HEALTH_TIMEOUT_MS = 3000;
-
 /** `syncState.lastError` when the stored token had already expired (not sent). */
 const TOKEN_EXPIRED_SYNC_ERROR = "token-expired";
 
 export default defineBackground(() => {
   logger.info("M365 Copilot Background Script loaded", { id: ext().runtime.id });
-
-  /**
-   * Dónde escucha VS Code. No siempre es el puerto de siempre: si en ese
-   * equipo está reservado (Hyper-V, WSL2 o Docker en Windows), el servidor
-   * abre uno de reserva y aquí se le encuentra preguntando a `/health`.
-   */
-  const vscode = new TokenServerLocator(async (baseUrl) => {
-    // Con límite: en un puerto de reserva puede haber otro programa que acepte
-    // la conexión y no conteste nunca, y la búsqueda se quedaría esperándole.
-    const res = await fetch(`${baseUrl}${HEALTH_ENDPOINT_PATH}`, {
-      method: "GET",
-      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
-    });
-    return res.ok ? await res.json() : null;
-  });
-
-  /**
-   * `fetch` contra el servidor local. Si en el puerto conocido no contesta
-   * nadie, lo busca en los demás y repite allí; si no aparece, falla como
-   * fallaba antes (VS Code no está abierto).
-   */
-  async function fetchVSCode(path: string, init: RequestInit): Promise<Response> {
-    try {
-      return await fetch(`${vscode.url}${path}`, init);
-    } catch (error) {
-      const tried = vscode.port;
-      if (!(await vscode.locate()) || vscode.port === tried) throw error;
-      logger.info(`VS Code escucha en el puerto ${vscode.port}; se reintenta allí`);
-      return fetch(`${vscode.url}${path}`, init);
-    }
-  }
 
   // Construye un perfil completo a partir del store crudo (misma forma que el userscript).
   function buildProfile(store: any): CopilotProfile | null {
@@ -83,30 +53,49 @@ export default defineBackground(() => {
    * auto-renovador saber si hace falta reenviar (p. ej. porque VS Code arrancó
    * después de la captura) sin repetir POSTs a ciegas.
    */
-  async function sendProfileToVSCode(store: unknown): Promise<boolean> {
+  const credentialFence = new CredentialDeliveryFence();
+  function sendProfileToVSCode(store: unknown): Promise<boolean> {
+    return credentialFence.send(() => deliverProfile(store));
+  }
+
+  async function deliverProfile(store: unknown): Promise<boolean> {
+    if (await getStorage("paused")) return false;
     const profile = buildProfile(store);
     if (!profile) return false;
+    // A captured object may have survived a reset or a newer account switch.
+    const currentStore=await getStorage("currentProfile");
+    const current=buildProfile(currentStore);
+    const capturedAt=(store as {capturedAt?:unknown} | null)?.capturedAt;
+    if (!current || current.accessToken !== profile.accessToken || capturedAt !== currentStore?.capturedAt) return false;
 
-    await patchStorage("syncState", { lastSyncAttemptAt: Date.now() });
+    try { await patchStorage("syncState", { lastSyncAttemptAt: Date.now() }); } catch { return false; }
 
     if (!isTokenUsable(profile)) {
       logger.warn("El token guardado ya caducó: no se envía a VS Code");
-      await patchStorage("syncState", { lastError: TOKEN_EXPIRED_SYNC_ERROR });
+      await patchStorage("syncState", { lastError: TOKEN_EXPIRED_SYNC_ERROR }).catch(()=>undefined);
       return false;
     }
 
     try {
-      const response = await fetchVSCode(TOKEN_ENDPOINT_PATH, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(profile),
-      });
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-      }
-
-      logger.info("Profile sent to VS Code successfully");
+      const settings = await readCredentialSettings();
+      if (!isFreshCapture(capturedAt,await readCaptureCutoff()))
+        throw new Error("Stale or invalid local profile capture. Refresh required.");
+      const receivers=await discoverLocalReceivers(settings.receiver.ports);
+      if(!receivers.length)throw new Error("No configured local receiver responded to health discovery.");
+      const fingerprint=await profileFingerprint(profile.accessToken);
+      const latestStore=await getStorage("currentProfile");
+      if(latestStore?.accessToken!==profile.accessToken||latestStore?.capturedAt!==capturedAt)return false;
+      const unknown=uncertainProfileFingerprints(await readCredentialSyncState());
+      if(!unknown||unknown.length>=128||unknown.includes(fingerprint))
+        throw new Error("Prior credential delivery unconfirmed; refresh the token instead of replaying.");
+      await patchStorage("syncState",{uncertainTokenFingerprints:[...unknown,fingerprint]});
+      if(!uncertainProfileFingerprints(await readCredentialSyncState())?.includes(fingerprint))
+        throw new Error("Credential delivery reservation could not be verified.");
+      const replies=await postDiscoveredReceivers(receivers,"/token",JSON.stringify(buildTokenPayload(profile)),async port=>(await readCredentialSettings()).receiver.ports.includes(port));
+      const definitive=replies.every(({response})=>response!==null&&(response.ok||response.status>=400&&response.status<500&&response.status!==408));
+      if(definitive)await patchStorage("syncState",{uncertainTokenFingerprints:unknown});
+      if(!replies.some(({response})=>response?.ok))throw new Error("No configured receiver confirmed the profile.");
+      logger.info("Profile delivered to configured local receiver(s)");
       await setStorage("lastSyncedAt", new Date().toISOString());
       await patchStorage("syncState", {
         syncedTokenExp: tokenStamp(profile),
@@ -118,7 +107,7 @@ export default defineBackground(() => {
       logger.warn("Failed to send profile to VS Code (VS Code may not be running):", message);
       // No es un error crítico; VS Code puede no estar ejecutándose. El
       // auto-renovador reintentará en el siguiente latido.
-      await patchStorage("syncState", { lastError: message });
+      await patchStorage("syncState", { lastError: message }).catch(()=>undefined);
       return false;
     }
   }
@@ -128,19 +117,76 @@ export default defineBackground(() => {
     return (await readHealth()) !== null;
   }
 
-  /**
-   * El health-check es además por donde VS Code pide cerrar la sesión, y lo
-   * que dice en qué puerto está: se pregunta en todos los candidatos.
-   */
-  function readHealth(): Promise<TokenServerHealth | null> {
-    return vscode.locate();
+  /** El health-check es además por donde VS Code pide cerrar la sesión. */
+  interface Health {
+    status?: string;
+    /** Cierre de sesión pedido desde VS Code y todavía sin atender. */
+    pendingSignOut?: { id?: string } | null;
+  }
+
+  /** GET /status del receptor: metadatos del perfil sin secretos. */
+  interface ServerStatus {
+    ok?: boolean;
+    profile?: {
+      configured?: boolean;
+      usable?: boolean;
+      rejected?: boolean;
+      expiresInMinutes?: number | null;
+      capturedAt?: string | null;
+      modelDiscovery?:unknown;
+      modelDiscoverySource?:unknown;
+    } | null;
+  }
+
+  async function readServerStatus(): Promise<{
+    port: number;
+    configured: boolean;
+    usable: boolean;
+    rejected: boolean;
+    expiresInMinutes: number | null;
+    capturedAt: string | null;
+    modelDiscovery:ObservedModelGroup[];
+    modelDiscoverySource:"live"|"cached"|null;
+  } | null> {
+    try {
+      const settings = await getStorage("settings");
+      const receivers=await discoverLocalReceivers(settings.receiver.ports);
+      // Prefer the standalone Server's observed menu when present, without
+      // confusing a successful VS Code health check with a model catalog.
+      for(const receiver of receivers.sort((a,b)=>Number(b.service==="m365-copilot-server")-Number(a.service==="m365-copilot-server"))){
+        try{
+          const res=await localServerRequest([receiver.port],"/status");
+          if(!res?.ok)continue;
+          const body=(await res.json()) as ServerStatus;
+          const p=body.profile??null;
+          return {port:receiver.port,configured:p?.configured??false,
+            usable:p?.usable??false,rejected:p?.rejected??false,
+            expiresInMinutes:p?.expiresInMinutes??null,capturedAt:p?.capturedAt??null,
+            modelDiscovery:currentObservedGroups(p,(await getStorage("currentProfile"))?.capturedAt),
+            modelDiscoverySource:p?.modelDiscoverySource==="cached"?"cached":p?.modelDiscoverySource==="live"?"live":null};
+        }catch{/* next explicitly configured status source */}
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function readHealth(): Promise<Health | null> {
+    try {
+      const settings = await getStorage("settings");
+      const receivers=await discoverLocalReceivers(settings.receiver.ports);
+      return receivers.length?{status:"ok"}:null;
+    } catch {
+      return null;
+    }
   }
 
   /** Id del cierre de sesión que VS Code tiene pendiente, si hay alguno. */
   async function pendingSignOutId(): Promise<string | null> {
-    const health = await readHealth();
-    const id = health?.pendingSignOut?.id;
-    return typeof id === "string" && id ? id : null;
+    // Public health cannot cause a sign-out. Reverse authenticated control
+    // remains deliberately held.
+    return null;
   }
 
   /**
@@ -149,15 +195,16 @@ export default defineBackground(() => {
    * que borre también el token que tenía guardado. Si no está escuchando no
    * pasa nada — su token lo borró antes de pedirlo.
    */
-  async function reportSignOutToVSCode(id: string | null, report: HardResetReport): Promise<void> {
+  async function reportSignOutToServer(id:string,report:HardResetReport):Promise<void> {
     try {
-      await fetchVSCode(SIGNOUT_ENDPOINT_PATH, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id, report }),
-      });
-    } catch (err) {
-      logger.debug("VS Code no recogió el aviso de cierre de sesión:", err);
+      const settings=await readCredentialSettings();
+      const receivers=await discoverLocalReceivers(settings.receiver.ports);
+      const results=await postDiscoveredReceivers(receivers,"/signout",JSON.stringify({id,report}),async port=>(await readCredentialSettings()).receiver.ports.includes(port));
+      if(!results.length||results.some(result=>!result.response?.ok))throw new Error("Sign-out not confirmed");
+    } catch {
+      const message="Local M365 Server sign-out unconfirmed; local browser reset may have completed.";
+      report.errors.push(message);
+      logger.warn(message);
     }
   }
 
@@ -171,11 +218,19 @@ export default defineBackground(() => {
    * siguiente latido se ponga a abrir pestañas mientras el usuario está
    * escribiendo su contraseña.
    */
-  async function hardReset(
+  function hardReset(
     options: { requestId?: string | null; driveTabId?: number | null } = {},
   ) {
+    return credentialFence.reset(() => resetMicrosoftSession(options));
+  }
+
+  async function resetMicrosoftSession(
+    options: { requestId?: string | null; driveTabId?: number | null },
+  ) {
     const requestId = options.requestId ?? null;
-    await setStorage("currentProfile", null);
+    // Persist the local freshness barrier before clearing the captured profile.
+    await advanceLocalCaptureCutoff();
+    await clearCurrentProfileVerified();
     await setStorage("lastSyncedAt", null);
     await setStorage("hasEverCaptured", false);
     await setStorage("refreshState", {
@@ -183,11 +238,13 @@ export default defineBackground(() => {
       lastAction: "needsUser",
       lastReason: "sesión cerrada a petición",
     });
-    await setStorage("syncState", { ...EMPTY_SYNC_STATE });
+    await patchStorage("syncState",{syncedTokenExp:null,lastSyncAttemptAt:null,lastError:null});
     if (requestId) await setStorage("handledSignOutId", requestId);
 
     const report = await hardResetMicrosoftSession({ driveTabId: options.driveTabId ?? null });
-    await reportSignOutToVSCode(requestId, report);
+    // Captures generated during logout are also stale.
+    await advanceLocalCaptureCutoff();
+    await reportSignOutToServer(requestId??crypto.randomUUID(),report);
     return report;
   }
 
@@ -253,24 +310,34 @@ export default defineBackground(() => {
       return { connected };
     },
 
+    GET_SERVER_STATUS: async () => {
+      return await readServerStatus();
+    },
+
     PROFILE_UPDATED: async (data: any) => {
-      if (await getStorage("paused")) return { status: "ok" as const };
-      const previous = await getStorage("currentProfile");
-      if (!supersedesCapture(previous, data)) {
-        logger.debug("Un frame publicó una captura que no mejora la guardada; se ignora");
-        return { status: "ok" as const };
-      }
-      await setStorage("currentProfile", data);
+      await credentialFence.capture(async () => {
+        if (await getStorage("paused")) return;
+        if (!isFreshCapture(data?.capturedAt,await readCaptureCutoff())) {
+          logger.warn("Stale or unverified capture timestamp ignored after session reset.");
+          return;
+        }
+        const previous = await getStorage("currentProfile");
+        if (!supersedesCapture(previous, data)) {
+          logger.debug("Un frame publicó una captura que no mejora la guardada; se ignora");
+          return;
+        }
+        await setStorage("currentProfile", data);
 
-      const isNewToken = Boolean(data?.accessToken) && data.accessToken !== previous?.accessToken;
-      if (isNewToken) {
-        // Reinicia el backoff y recoge la pestaña que hubiéramos abierto.
-        await onTokenCaptured(data);
-      }
+        const isNewToken = Boolean(data?.accessToken) && data.accessToken !== previous?.accessToken;
+        if (isNewToken) {
+          // Reinicia el backoff y recoge la pestaña que hubiéramos abierto.
+          await onTokenCaptured(data);
+        }
 
-      // Un único envío por actualización: antes esto lo hacía además un listener
-      // de `chrome.storage.onChanged`, así que cada captura mandaba dos POST.
-      await sendProfileToVSCode(data);
+        // Un único envío por actualización: antes esto lo hacía además un listener
+        // de `chrome.storage.onChanged`, así que cada captura mandaba dos POST.
+        await sendProfileToVSCode(data);
+      });
       return { status: "ok" as const };
     },
 
@@ -305,6 +372,15 @@ export default defineBackground(() => {
       });
     },
 
+    SETTINGS_CHANGED: async () => {
+      const settings=await getStorage("settings");
+      if(settings.receiver.ports.length>0){
+        const data=await getStorage("currentProfile");
+        if(buildProfile(data))await sendProfileToVSCode(data);
+      }
+      return { status: "ok" as const };
+    },
+
     SEND_TO_VSCODE: async () => {
       const data = await getStorage("currentProfile");
       if (!buildProfile(data)) {
@@ -329,11 +405,17 @@ export default defineBackground(() => {
 
   ext().runtime.onInstalled.addListener((details) => {
     logger.info("Extension installed:", details.reason);
-    if (details.reason === "install") {
-      void setStorage("installedAt", new Date().toISOString());
-    }
-    // Reinstalar o actualizar mata la alarma: hay que rearmarla.
-    void runRefreshCycle().catch(() => {});
+    void (async()=>{
+      if(details.reason==="install")await setStorage("installedAt",new Date().toISOString());
+      if(details.reason==="update"){
+        // Keep currentProfile and account/session intact. Only migrate local
+        // preferences and invalidate the previous receiver's sync indication.
+        await setStorage("settings",await readCredentialSettings());
+        await setStorage("lastSyncedAt",null);
+        await patchStorage("syncState",{syncedTokenExp:null,lastSyncAttemptAt:null,lastError:null});
+      }
+      await runRefreshCycle();
+    })().catch(()=>{});
   });
 
   // Al abrir el navegador el service worker despierta aquí: un ciclo inmediato

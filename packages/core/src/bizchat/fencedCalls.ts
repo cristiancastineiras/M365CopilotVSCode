@@ -217,11 +217,19 @@ function coerce(value: string, type: string | undefined): unknown {
     return text && Number.isFinite(number) ? number : text;
   }
   if (type?.startsWith("array") || type === "object") {
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (type === "object" || Array.isArray(parsed)) return parsed;
-    } catch {
-      /* not JSON */
+    // Some models quote the entire JSON array/object like a shell argument.
+    // Unwrap at most one explicit quoting layer, only if the resulting text
+    // parses as the declared container. Never evaluate or invent arguments.
+    const candidates = [text];
+    if (text.startsWith("'") && text.endsWith("'")) candidates.push(text.slice(1, -1));
+    for (const candidate of candidates) {
+      try {
+        let parsed: unknown = JSON.parse(candidate);
+        if (typeof parsed === "string") parsed = JSON.parse(parsed);
+        if (type === "object" ? parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) : Array.isArray(parsed)) return parsed;
+      } catch {
+        /* not a JSON container */
+      }
     }
     return type === "object" ? text : text ? [text] : [];
   }
@@ -372,6 +380,7 @@ export function renderFencedTemplate(
 ): string {
   const placeholder = (name: string) => {
     const parameter = parameters.find((candidate) => candidate.name === name);
+    if (parameter?.structuredExample) return parameter.structuredExample;
     const about = parameter?.enumValues.length
       ? parameter.enumValues.join("|")
       : parameter?.description || parameter?.type || name;

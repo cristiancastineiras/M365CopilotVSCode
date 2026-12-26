@@ -2,10 +2,13 @@ import * as http from "http";
 import * as crypto from "node:crypto";
 import * as vscode from "vscode";
 import {
+  DEFAULT_TOKEN_SERVER_PORTS,
   HEALTH_ENDPOINT_PATH,
   SIGNOUT_ENDPOINT_PATH,
   TOKEN_ENDPOINT_PATH,
-  TOKEN_SERVER_PORTS,
+  TOKEN_SERVER_HOST,
+  TOKEN_SERVER_PORT,
+  sanitizeTokenServerPorts,
   type SignOutReport,
 } from "@m365copilot/core";
 import {
@@ -109,13 +112,9 @@ export interface SignOutOutcome {
  * por donde se coordina el cierre de sesión completo con el navegador.
  */
 export class TokenAutoRefreshServer implements vscode.Disposable {
-  private server: http.Server | null = null;
-  /**
-   * Puerto en el que acabó escuchando, o null si no escucha. No es fijo: el
-   * de siempre puede estar reservado por Windows (Hyper-V, WSL2, Docker), y
-   * entonces se usa uno de reserva que el navegador encuentra por `/health`.
-   */
-  private port: number | null = null;
+  private servers: http.Server[] = [];
+  /** Puertos en los que el servidor terminó escuchando (vacío si ninguno). */
+  readonly boundPorts: number[] = [];
   private pendingSignOut: PendingSignOut | null = null;
   private readonly signedOut = new vscode.EventEmitter<SignOutOutcome>();
   /** Se dispara cuando el navegador confirma que ya cerró la sesión. */
@@ -127,11 +126,19 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
    * @param onTokenRejected called when a pushed profile cannot be used: the
    * browser retries in silence, so without this only the log would say so.
    */
+  private readonly store: ProfileStore;
+  private readonly onTokenReceived: ((profile: CopilotProfile) => void) | undefined;
+  private readonly onTokenRejected: ((reason: string) => void) | undefined;
+
   constructor(
-    private readonly store: ProfileStore,
-    private readonly onTokenReceived?: (profile: CopilotProfile) => void,
-    private readonly onTokenRejected?: (reason: string) => void,
-  ) {}
+    store: ProfileStore,
+    onTokenReceived?: (profile: CopilotProfile) => void,
+    onTokenRejected?: (reason: string) => void,
+  ) {
+    this.store = store;
+    this.onTokenReceived = onTokenReceived;
+    this.onTokenRejected = onTokenRejected;
+  }
 
   /**
    * Deja pedido un cierre de sesión completo y devuelve su id. El id es el
@@ -158,9 +165,16 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
   }
 
   start(): void {
-    if (this.server) return;
+    if (this.servers.length > 0) return;
 
-    const server = http.createServer(async (req, res) => {
+    // Puertos configurables (`m365copilot.tokenServer.ports`); por defecto el
+    // contrato histórico 51827. Un puerto ocupado no tumba los demás.
+    const configured = vscode.workspace.getConfiguration("m365copilot").get<unknown>("tokenServer.ports");
+    const ports = sanitizeTokenServerPorts(
+      Array.isArray(configured) && configured.length > 0 ? configured : DEFAULT_TOKEN_SERVER_PORTS,
+    );
+
+    const handler: http.RequestListener = async (req, res) => {
       traceRequest(req, res);
       // GM_xmlhttpRequest (el que usa el userscript) no está sujeto a CORS y
       // normalmente no manda `Origin`, así que esas peticiones legítimas no
@@ -177,13 +191,38 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
         res.setHeader("Vary", "Origin");
         if (originAllowed) {
           res.setHeader("Access-Control-Allow-Origin", origin);
-          res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+          res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
           res.setHeader("Access-Control-Allow-Headers", "Content-Type");
         }
       }
 
       if (req.method === "OPTIONS") {
         respond(res, originAllowed || !origin ? 200 : 403);
+        return;
+      }
+
+      // Pull side of the token contract: a local backend (m365-copilot-server)
+      // with no stored profile GETs /token to fetch the profile stored here
+      // instead of waiting for a push. Same origin policy as the POST below: a
+      // cross-origin request from a non-allowed origin gets 403 (and no CORS
+      // headers, so the browser blocks the response before it can be read).
+      // Local processes send no Origin header and are the intended clients.
+      if (req.method === "GET" && req.url === TOKEN_ENDPOINT_PATH) {
+        if (typeof origin === "string" && origin && !originAllowed) {
+          respond(res, 403, { success: false, error: "Origin not allowed" });
+          return;
+        }
+        try {
+          const profile = await this.store.get();
+          if (!profile) {
+            respond(res, 404, { success: false, error: "No profile stored" });
+            return;
+          }
+          debug(traces.get(res)?.scope ?? "http", "serving the stored profile over GET /token");
+          respond(res, 200, profile);
+        } catch (error) {
+          respond(res, 500, { success: false, error: String(error) });
+        }
         return;
       }
 
@@ -254,46 +293,51 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
         respond(res, 200, {
           status: "ok",
           service: "m365-copilot-vscode",
+          ports: [...this.boundPorts],
           pendingSignOut: this.pendingSignOut,
         });
         return;
       }
 
       respond(res, 404);
-    });
+    };
 
-    this.server = server;
-    void this.listen(server);
-  }
-
-  /**
-   * Abre el primer puerto disponible y deja dicho en el registro qué pasó con
-   * cada uno: es lo único que ve quien intenta entender por qué el navegador
-   * dice que VS Code no contesta.
-   */
-  private async listen(server: http.Server): Promise<void> {
-    const result = await listenOnTokenServerPort(server);
-    // `dispose()` llegó mientras se abría: no dejar un puerto escuchando.
-    if (this.server !== server) {
-      if (result.state === "listening") server.close();
+    if (ports.length === 1 && ports[0] === TOKEN_SERVER_PORT) {
+      const server = http.createServer(handler);
+      this.servers.push(server);
+      void listenOnTokenServerPort(server).then(result => {
+        if (!this.servers.includes(server)) {
+          if (result.state === "listening") server.close();
+          return;
+        }
+        for (const skipped of result.skipped) log(t("log.server.portSkipped", skipped.port, skipped.code));
+        if (result.state === "listening") {
+          this.boundPorts.push(result.port);
+          server.on("error", error => log(t("log.server.error", error.message)));
+          log(t("log.server.listening", result.port));
+          if (result.skipped.length > 0) log(t("log.server.fallback", result.port));
+        } else if (result.state === "owned") {
+          log(t("log.server.portInUse", result.port));
+        } else {
+          log(t("log.server.noPort", ports.join(", ")));
+        }
+      });
       return;
     }
-
-    for (const skipped of result.skipped) {
-      log(t("log.server.portSkipped", skipped.port, skipped.code));
-      debug("http", `port ${skipped.port} could not be opened`, skipped);
-    }
-
-    if (result.state === "listening") {
-      this.port = result.port;
-      server.on("error", (error: Error) => log(t("log.server.error", error.message)));
-      log(t("log.server.listening", result.port));
-      if (result.skipped.length > 0) log(t("log.server.fallback", result.port));
-    } else if (result.state === "owned") {
-      log(t("log.server.portInUse", result.port));
-      debug("http", `port ${result.port} belongs to ${result.service}`);
-    } else {
-      log(t("log.server.noPort", TOKEN_SERVER_PORTS.join(", ")));
+    for (const port of ports) {
+      const server = http.createServer(handler);
+      this.servers.push(server);
+      server.on("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "EADDRINUSE") {
+          log(t("log.server.portInUse", port));
+        } else {
+          log(t("log.server.error", error.message));
+        }
+      });
+      server.listen(port, TOKEN_SERVER_HOST, () => {
+        this.boundPorts.push(port);
+        log(t("log.server.listening", port));
+      });
     }
   }
 
@@ -327,12 +371,11 @@ export class TokenAutoRefreshServer implements vscode.Disposable {
 
   dispose(): void {
     this.signedOut.dispose();
-    if (this.server) {
-      const listening = this.port !== null;
-      this.server.close();
-      this.server = null;
-      this.port = null;
-      if (listening) log(t("log.server.stopped"));
+    if (this.servers.length > 0) {
+      for (const server of this.servers) if (server.listening) server.close();
+      this.servers = [];
+      this.boundPorts.length = 0;
+      log(t("log.server.stopped"));
     }
   }
 }

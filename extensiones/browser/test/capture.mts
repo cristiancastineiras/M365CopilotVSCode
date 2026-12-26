@@ -110,6 +110,16 @@ function testDiagnosis() {
   assert.equal(diagnoseToken({}, jwt({ exp: inMinutes(-5) }), NOW).diagnosis, "expired");
   const current = { accessToken: fresh, claims: acceptToken({}, fresh, NOW)!.claims };
   assert.equal(diagnoseToken(current, fresh, NOW).diagnosis, "duplicate");
+  const weaker = jwt({ aud: "https://substrate.office.com", exp: inMinutes(90) });
+  assert.equal(diagnoseToken(current, weaker, NOW).diagnosis, "weaker-audience");
+  const capturedAt = new Date(NOW).toISOString();
+  assert.equal(supersedesCapture({...current,capturedAt}, {
+    accessToken: weaker, claims: { aud: "https://substrate.office.com", exp: inMinutes(90) }, capturedAt,
+  }), false, "generic token from another frame must not replace BizChat token");
+  assert.equal(supersedesCapture({...current,capturedAt}, {
+    accessToken: jwt({exp:inMinutes(95)}), claims: {aud:"https://substrate.office.com/sydney",exp:inMinutes(95)},capturedAt,
+  }), true, "new Sydney token accepted");
+
   assert.equal(
     diagnoseToken(current, jwt({ exp: inMinutes(30) }), NOW).diagnosis,
     "older-than-current",

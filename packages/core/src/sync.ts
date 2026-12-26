@@ -88,10 +88,15 @@ export class TokenServerLocator {
    * @param readHealth lee `/health` en esa URL base y devuelve el JSON, o
    * null (o un rechazo) si ahí no contesta nadie.
    */
+  private readonly readHealth: (baseUrl: string) => Promise<unknown>;
+  private readonly ports: readonly number[];
   constructor(
-    private readonly readHealth: (baseUrl: string) => Promise<unknown>,
-    private readonly ports: readonly number[] = TOKEN_SERVER_PORTS,
-  ) {}
+    readHealth: (baseUrl: string) => Promise<unknown>,
+    ports: readonly number[] = TOKEN_SERVER_PORTS,
+  ) {
+    this.readHealth = readHealth;
+    this.ports = ports;
+  }
 
   /** Puerto donde contestó por última vez (el de siempre hasta entonces). */
   get port(): number {

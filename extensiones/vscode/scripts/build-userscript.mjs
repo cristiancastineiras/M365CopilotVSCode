@@ -36,6 +36,7 @@ const MATCHES = [
 ];
 const GRANTS = [
   "GM_getValue",
+  "GM_info",
   "GM_setValue",
   "GM_addValueChangeListener",
   "GM_setClipboard",

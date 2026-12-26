@@ -31,7 +31,7 @@ Personal or Family subscription.
 | Piece                               | Where                                                                                                                                                                                                                                                                                                                                                                                        | What it does                                                                                                                                                  |
 | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Browser extension** (recommended) | [Chrome Web Store](https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd) · [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/) · [`extensiones/browser`](https://github.com/cristiancastineiras/M365CopilotVSCode/tree/main/extensiones/browser) · [releases](https://github.com/cristiancastineiras/M365CopilotVSCode/releases) | Captures the token on the M365 Copilot website, renews it before it expires and sends it to VS Code automatically.                                            |
-| **Userscript** (alternative)        | [`m365copilot-token.user.js`](m365copilot-token.user.js)                                                                                                                                                                                                                                                                                                                                     | The same capture as the browser extension, for Tampermonkey/Violentmonkey: it sends the token to VS Code by itself and shows the connection in a small panel. |
+| **Userscript** (alternative)        | [`m365copilot-token.user.js`](m365copilot-token.user.js)                                                                                                                                                                                                                                                                                                                                     | The same capture as the browser extension: automatic local delivery requires a userscript manager with verified redirect denial; other managers retain capture and manual copy. A small panel shows the connection. |
 | **VS Code extension**               | this folder                                                                                                                                                                                                                                                                                                                                                                                  | Registers the models, the M365 Copilot agent and its skills, the editor/SCM actions and the agent tools, and talks to Microsoft 365 Copilot with your token.  |
 
 ## Quick start
@@ -47,7 +47,12 @@ Personal or Family subscription.
      it connect to `localhost` — allow it: that is VS Code. The panel lights up
      when VS Code has the token. Without that permission, **Copy token** in the
      panel and **M365 Copilot: Paste profile or token** still work (the token in
-     the clipboard is detected, so Enter is enough).
+     the clipboard is detected, so Enter is enough). Automatic raw delivery is
+     enabled only on Tampermonkey reporting build 6180 or later, which documents
+     redirect denial. Use **Configure local receiver ports** in the userscript
+     menu to set the loopback candidates (the default includes the usual fallback
+     ports); discovery is read-only before sending, and an uncertain write is
+     not automatically replayed. Unavailable or malformed receipt storage holds delivery. The receipt is a best-effort local fence, not an exactly-once guarantee across independent tabs or processes. Other managers retain capture and manual copy.
    - _Without installing anything (e.g. a managed browser):_ open
      <https://m365.cloud.microsoft/chat/>, open DevTools (F12) → **Network**,
      type `chathub` in the filter, send a message, right-click the request that
@@ -392,9 +397,11 @@ So the extension asks your account for its own model menu — the one the M365
 Copilot web app shows you — with the same token the chat uses
 (`GET /m365Copilot/getgptlist`). It asks on start, every time a new token
 arrives (it may be another account) and when you run **M365 Copilot: Update
-models**; the chat's model picker updates by itself, and the last menu is kept
-for when the network is down. With a Microsoft 365 Copilot licence the menu
-also has the licence's models (Claude Opus 5.5, Claude Sonnet 5 / 5.5, GPT-6,
+models**; the chat's model picker updates by itself. Offline menus and
+availability warnings are kept separately for each account. Switching
+accounts or signing out clears the previous account's picker state. With a
+Microsoft 365 Copilot licence the menu also has the licence's models (Claude
+Opus 5.5, Claude Sonnet 5 / 5.5, GPT-6,
 GPT-6.1 Sol…): the extension asks for both menus and sends those models' turns
 on the licence. Claude needs your admin to have Anthropic models enabled.
 

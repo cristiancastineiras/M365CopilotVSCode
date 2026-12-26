@@ -217,6 +217,7 @@ export const es: Record<keyof typeof en, string> = {
   "menu.models": "Modelos: actualizar y ver la lista",
   "log.modelsMenu": "menú de modelos de tu cuenta cargado: {0} modelos",
   "log.modelsMenuFailed": "menú de modelos de tu cuenta no cargado ({0}); se usa la última lista",
+  "log.modelsStateFailed": "no se pudo actualizar el estado del selector de modelos ({0})",
 
   // ------------------------------------------------------------ proveedor
   "provider.noToken": "No hay token de M365 Copilot. Ejecuta «M365 Copilot: Pegar perfil o token».",

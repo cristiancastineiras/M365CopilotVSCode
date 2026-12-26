@@ -15,6 +15,43 @@ export const TOKEN_SERVER_PORT = 51827;
 export const TOKEN_SERVER_URL = `http://${TOKEN_SERVER_HOST}:${TOKEN_SERVER_PORT}`;
 
 /**
+ * Puertos por defecto del servidor local (el de la extensión de VS Code).
+ * El servidor puede escuchar en varios a la vez (ver
+ * `m365copilot.tokenServer.ports`); el primero es el contrato histórico.
+ */
+export const DEFAULT_TOKEN_SERVER_PORTS: readonly number[] = [TOKEN_SERVER_PORT];
+
+/** Rango válido para un puerto local configurable y tope de la lista. */
+export const TOKEN_SERVER_PORT_MIN = 1024;
+export const TOKEN_SERVER_PORT_MAX = 65535;
+export const MAX_TOKEN_SERVER_PORTS = 8;
+
+/**
+ * Normaliza una lista de puertos leída de cualquier sitio (settings de VS
+ * Code, ajustes de la extensión de navegador…): sólo enteros en rango, sin
+ * duplicados, con tope; si no queda ninguno válido cae en el contrato por
+ * defecto. Pura, para compartirla entre ambos lados.
+ */
+export function sanitizeTokenServerPorts(value: unknown): number[] {
+  if (!Array.isArray(value)) return [...DEFAULT_TOKEN_SERVER_PORTS];
+  const out: number[] = [];
+  for (const entry of value) {
+    const n = typeof entry === "string" ? Number(entry) : entry;
+    if (
+      typeof n === "number" &&
+      Number.isInteger(n) &&
+      n >= TOKEN_SERVER_PORT_MIN &&
+      n <= TOKEN_SERVER_PORT_MAX &&
+      !out.includes(n)
+    ) {
+      out.push(n);
+      if (out.length >= MAX_TOKEN_SERVER_PORTS) break;
+    }
+  }
+  return out.length > 0 ? out : [...DEFAULT_TOKEN_SERVER_PORTS];
+}
+
+/**
  * Puertos en los que puede escuchar el servidor local, por orden de
  * preferencia: el de siempre y dos de reserva.
  *

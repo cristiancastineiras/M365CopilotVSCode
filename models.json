@@ -1,7 +1,7 @@
 {
   "$comment": "Online catalog of M365 Copilot models, downloaded by the VS Code extension on start and every 12 h (setting m365copilot.models.updateFromCatalog). Add an entry to offer a new model to every user without a release; set \"hidden\": true to retire one (also for installed versions that ship it). 'tone' is the BizChat tone the web app sends (the browser extension and userscript also detect them automatically). 'name' is shown after 'M365 Copilot · ' — use the web app's own labels. 'Tone@paid' is that tone on the paid scenario (a Microsoft 365 Copilot licence: Claude Opus 5.5, Claude Sonnet 5 / 5.5, GPT-6); versions without paid models skip such entries. Only list tones seen working: a tone the service knows can still be refused, or answered with a canned reply instead of the model.",
   "version": 1,
-  "updated": "2026-10-14",
+  "updated": "2026-12-17",
   "models": [
     {
       "tone": "Chat",
@@ -76,11 +76,27 @@
       }
     },
     {
+      "tone": "Gpt_62_Sol_Reasoning",
+      "name": "GPT 6.2 Sol",
+      "detail": {
+        "en": "GPT 6.2 Sol, a reasoning model: it thinks before answering, so it is slower.",
+        "es": "GPT 6.2 Sol, un modelo de razonamiento: piensa antes de responder, así que es más lento."
+      }
+    },
+    {
       "tone": "Gpt_5_6_Chat",
       "name": "GPT 5.6 Quick response",
       "detail": {
         "en": "GPT 5.6, quick response. For agent work, GPT 5.5 or a “Think deeper” model usually does better.",
         "es": "GPT 5.6, respuesta rápida. Para tareas de agente suele ir mejor GPT 5.5 o un modelo «Pensar más a fondo»."
+      }
+    },
+    {
+      "tone": "Gpt_62_Chat",
+      "name": "GPT 6.2 Quick response",
+      "detail": {
+        "en": "GPT 6.2, quick response.",
+        "es": "GPT 6.2, respuesta rápida."
       }
     },
     {

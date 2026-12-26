@@ -7,6 +7,7 @@ import type { AccountKind } from "@m365copilot/core";
 import { ext } from "./api";
 import type { HardResetReport } from "./hardReset";
 import type { RefreshState, SyncState } from "./storage";
+import type {ObservedModelGroup} from "./detectedModels";
 
 /** Lo que el popup necesita para explicar en una pantalla qué está pasando. */
 export interface RefreshStatus {
@@ -26,6 +27,24 @@ export interface MessageMap {
   PING: { request: void; response: { status: "pong"; url?: string } };
   GET_PROFILE: { request: void; response: { profile: any; lastSyncedAt: string | null } };
   CHECK_VSCODE: { request: void; response: { connected: boolean } };
+  /**
+   * Estado del perfil que tiene el backend local (m365-copilot-server) en su
+   * receptor: permite distinguir "el receptor responde" de "el servidor acepta
+   * el token ahora mismo". `null` si ningún puerto respondió.
+   */
+  GET_SERVER_STATUS: {
+    request: void;
+    response: {
+      port: number;
+      configured: boolean;
+      usable: boolean;
+      rejected: boolean;
+      expiresInMinutes: number | null;
+      capturedAt: string | null;
+      modelDiscovery: ObservedModelGroup[];
+      modelDiscoverySource?:"live"|"cached"|null;
+    } | null;
+  };
   PROFILE_UPDATED: { request: any; response: { status: "ok" } };
   COPY_PROFILE: { request: void; response: { profile: any; text: string } };
   COPY_TOKEN: { request: void; response: { token: string } };
@@ -58,6 +77,11 @@ export interface MessageMap {
    * su propio token sola; muchas veces basta con recogerlo, sin recargar nada.
    */
   RESCAN_TOKEN: { request: void; response: { status: "ok" } };
+  /**
+   * El popup guardó ajustes nuevos en storage: si hay perfil, el background
+   * reenvía el POST /token para que el backend los aplique ya.
+   */
+  SETTINGS_CHANGED: { request: void; response: { status: "ok" } };
 }
 
 export type MessageType = keyof MessageMap;

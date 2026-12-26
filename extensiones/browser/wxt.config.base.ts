@@ -39,11 +39,11 @@ export const sharedManifest: UserManifest = {
   // silencio con la sesión de siempre, sin volver a preguntar nada.
   permissions: ["storage", "tabs", "alarms", "cookies", "browsingData"],
   host_permissions: [
-    // Necesario para que el background pueda hacer fetch al servidor local de
-    // la extensión de VS Code (http://localhost:51827, o uno de sus puertos
-    // de reserva: ver TOKEN_SERVER_PORTS en @m365copilot/core) sin bloqueo de
-    // CORS. El patrón no puede limitar el puerto, así que ya los cubre todos.
+    // Host permission cannot express a port. The companion sends only to
+    // one explicitly configured loopback receiver. Deployment builds may
+    // choose literal IPv4 loopback to match a standalone receiver's bind.
     "http://localhost/*",
+    ...(process.env.VITE_M365_LOCAL_RECEIVER_HOST==="127.0.0.1"?["http://127.0.0.1/*"]:[]),
     // La API `cookies` exige permiso sobre la URL de cada cookie que se lee o
     // se borra, y `browsingData` sobre cada origen: la lista sale de
     // signOut.ts en @m365copilot/core, que es la única fuente de verdad de

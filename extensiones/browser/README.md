@@ -16,7 +16,7 @@ sync with VS Code, so you never copy and paste a token by hand.
   (`http://localhost:51827/token`) and resends it when VS Code starts later.
   If VS Code could not open that port (Windows reserves port ranges for
   Hyper-V, WSL2 and Docker), it listens on `41827` or `31827` instead, and the
-  background finds it by asking `/health` on the three ports.
+  background finds it by asking `/health` on configured loopback candidates. Settings preserves owner-selected ports. Unknown delivery is not automatically replayed; malformed or unavailable configuration/receipt storage holds credential writes. This is a browser-background-local fence, not an exactly-once guarantee across processes.
 - **Renewal:** about 12 minutes before the token expires it asks the M365 tab
   for a fresh one, then reloads that tab, then opens one in the background if
   there is none — with back-off, and a red badge when you have to sign in.

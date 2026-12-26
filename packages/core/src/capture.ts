@@ -322,6 +322,7 @@ export function supersedesCapture(
   ) {
     return false;
   }
+  if (!isEncryptedToken(incoming.accessToken) && hasSydneyAudience(current.claims?.aud) && !hasSydneyAudience(incoming.claims?.aud)) return false;
   const currentExp = current.claims?.exp;
   const incomingExp = incoming.claims?.exp;
   if (typeof currentExp === "number" && typeof incomingExp === "number")
