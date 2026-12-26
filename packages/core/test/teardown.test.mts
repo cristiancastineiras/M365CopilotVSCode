@@ -2002,15 +2002,19 @@ async function testAuthoritativeSnapshots() {
   let latest:string | undefined;
   let legacy="";
   let handle:CopilotTurnHandle|undefined;
+  let diagnostics: import("../src/bizchat/client.ts").NativeTurnDiagnostics | null | undefined;
   try {
     await within(streamCopilotTurnWithRetry({
       profile:makeProfile(server.port), endpointBase:mockBase(server.port),prompt:"PROMPT",tone:null,
       signal:new AbortController().signal,
-      callbacks:{onText:(delta)=>{legacy+=delta;},onTextSnapshot:(text:string)=>{latest=text;}},
+      callbacks:{onText:(delta)=>{legacy+=delta;},onTextSnapshot:(text:string)=>{latest=text;},onQuotaObservation:observation=>{diagnostics=observation.diagnostics;}},
       onTurnHandle:h=>{handle=h;}
     }),5000,"snapshot turn");
     assert.equal(latest,"Final citation [2] repeated","authoritative replacements must not concatenate old snapshots");
     assert.equal(legacy,"","snapshot consumer must not also receive append-only text");
+    assert.equal(diagnostics?.stream?.textEvents,7,"count accepted nonempty text events before downstream buffering");
+    assert.equal(diagnostics?.stream?.receivedChars,73,"count revision text once rather than entire repeated snapshots");
+    assert.ok(typeof diagnostics?.stream?.firstTextMs === "number");
     assert.ok(handle);
     await within(handle.teardown,5000,"snapshot teardown");
   } finally {server.close();}

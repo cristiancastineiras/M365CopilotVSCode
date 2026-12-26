@@ -141,18 +141,61 @@ const IDLE_TIMEOUT_MS = 90_000;
  * garbage frame repeating, never idle for more than a second at a time). */
 const MAX_TURN_MS = 5 * 60_000;
 
+/** Bounded, content-free observations, not authoritative backend identity or billing. */
+export interface NativeTurnDiagnostics {
+  readonly scenario: string;
+  readonly origins: readonly string[];
+  readonly serviceVersion: string | null;
+  readonly conversation: { readonly used: number; readonly max: number; readonly longDocSummaries: number | null } | null;
+  readonly stream: { readonly firstTextMs: number | null; readonly textEvents: number; readonly receivedChars: number;
+    readonly maxGapMs: number | null; readonly stallEvents: number } | null;
+}
+const NATIVE_ORIGINS = new Set(["officeweb", "DeepLeo", "TuringBot", "BotConnection", "EarlyProgress",
+  "SuggestionsProviderService", "ExtensibleHintGenerator", "CreateFileExecutor"]);
+const nativeCount = (n: unknown, max = 1_000_000_000): n is number =>
+  typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= max;
+const nativeObject = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : null;
+
+/** Drop arbitrary metadata: only verified origin labels, numeric version, and bounded counters. */
+export function normalizeNativeTurnDiagnostics(value: unknown): NativeTurnDiagnostics | null {
+  const d = nativeObject(value);
+  if (!d) return null;
+  const scenario = typeof d.scenario === "string" && /^OfficeWeb[A-Za-z]{0,40}Copilot$/.test(d.scenario)
+    ? d.scenario : "unknown";
+  const origins = Array.isArray(d.origins)
+    ? [...new Set(d.origins.slice(0,32).filter((v): v is string => typeof v === "string" && NATIVE_ORIGINS.has(v)))].sort()
+    : [];
+  const serviceVersion = typeof d.serviceVersion === "string" && /^\d{1,8}(?:\.\d{1,8}){1,5}$/.test(d.serviceVersion)
+    ? d.serviceVersion : null;
+  const c = nativeObject(d.conversation);
+  const conversation = c && nativeCount(c.used,1_000_000) && nativeCount(c.max,1_000_000) && c.max > 0
+    ? { used:c.used, max:c.max, longDocSummaries:nativeCount(c.longDocSummaries,1_000_000) ? c.longDocSummaries : null } : null;
+  const s = nativeObject(d.stream);
+  const stream = s && nativeCount(s.textEvents) && nativeCount(s.receivedChars) && nativeCount(s.stallEvents) &&
+    s.stallEvents <= Math.max(0,s.textEvents-1) &&
+    (s.textEvents ? nativeCount(s.firstTextMs) : s.firstTextMs === null) &&
+    (s.textEvents > 1 ? nativeCount(s.maxGapMs) : s.maxGapMs === null)
+    ? { firstTextMs:s.firstTextMs as number|null,textEvents:s.textEvents,receivedChars:s.receivedChars,
+      maxGapMs:s.maxGapMs as number|null,stallEvents:s.stallEvents } : null;
+  return {scenario,origins,serviceVersion,conversation,stream};
+}
+
 export interface QuotaObservation {
   /** Known provider counters only; missing is unknown, not unlimited or zero. */
   readonly accountDaily: number | null;
   readonly modelAllowances: Readonly<Record<string, number>>;
   readonly scenario: string;
   readonly observedAt: number;
+  readonly diagnostics?: NativeTurnDiagnostics | null;
 }
 const KNOWN_MODEL_ALLOWANCE_KEYS = new Set([
   "ClaudeOpusQueryDaily", "ClaudeOpusQuery75",
   "ClaudeSonnet55QueryDaily", "ClaudeSonnet55QueryWeekly",
   "GPT61SolQueryDaily", "GPT61SolQueryWeekly",
   "GPT62SolQueryDaily", "GPT62SolQueryWeekly",
+  "GPT61SolQueryDailyWord", "GPT61SolQueryWeeklyWord",
+  "GPT62SolQueryDailyWord", "GPT62SolQueryWeeklyWord", "DeepResearch",
   "GPT63AstraQueryDaily", "GPT63AstraQueryWeekly",
 ]);
 
@@ -599,6 +642,31 @@ export class TurnSummary {
   turnState: string | undefined;
   scenario = INCLUDED_SCENARIO;
   chars = 0;
+  private conversationCounters: NativeTurnDiagnostics["conversation"] = null;
+  private textEvents = 0;
+  private receivedChars = 0;
+  private firstTextMs: number | null = null;
+  private lastTextAt: number | null = null;
+  private maxGapMs: number | null = null;
+  private stallEvents = 0;
+  private readonly startedAt: number;
+  constructor(startedAt = performance.now()) { this.startedAt = startedAt; }
+
+  /** Local accepted text-event telemetry, independent of downstream buffering.
+   * Stalls are gaps of at least one second, not provider-reported token rates. */
+  noteText(chars: number, at = performance.now()): void {
+    if (!nativeCount(chars) || chars === 0 || !Number.isFinite(at) ||
+        at < this.startedAt || (this.lastTextAt !== null && at < this.lastTextAt)) return;
+    this.firstTextMs ??= Math.round(at-this.startedAt);
+    if (this.lastTextAt !== null) {
+      const gap = Math.round(at-this.lastTextAt);
+      this.maxGapMs = Math.max(this.maxGapMs ?? 0,gap);
+      if (gap >= 1000) this.stallEvents++;
+    }
+    this.lastTextAt = at;
+    this.textEvents++;
+    this.receivedChars += chars;
+  }
 
   /** One `arguments[]` entry of an update, or a stream item. */
   observe(payload: Record<string, unknown>): void {
@@ -607,7 +675,12 @@ export class TurnSummary {
       const record = throttling as Record<string, unknown>;
       const used = record.numUserMessagesInConversation;
       const max = record.maxNumUserMessagesInConversation;
-      if (typeof used === "number" && typeof max === "number") this.conversation = `${used}/${max}`;
+      if ("numUserMessagesInConversation" in record || "maxNumUserMessagesInConversation" in record) {
+        this.conversationCounters = nativeCount(used,1_000_000) && nativeCount(max,1_000_000) && max > 0
+          ? {used,max,longDocSummaries:nativeCount(record.numLongDocSummaryUserMessagesInConversation,1_000_000)
+            ? record.numLongDocSummaryUserMessagesInConversation : null} : null;
+        this.conversation = this.conversationCounters ? `${used}/${max}` : undefined;
+      }
       const metering = record.metering;
       if (metering && typeof metering === "object") {
         for (const [key, value] of Object.entries(metering as Record<string, unknown>)) {
@@ -675,6 +748,11 @@ export class TurnSummary {
       modelAllowances,
       scenario: /^OfficeWeb[A-Za-z]{0,40}Copilot$/.test(this.scenario) ? this.scenario : "unknown",
       observedAt,
+      diagnostics: normalizeNativeTurnDiagnostics({
+        scenario:this.scenario,origins:[...this.origins],serviceVersion:this.result?.serviceVersion,
+        conversation:this.conversationCounters,stream:{firstTextMs:this.firstTextMs,textEvents:this.textEvents,
+          receivedChars:this.receivedChars,maxGapMs:this.maxGapMs,stallEvents:this.stallEvents},
+      }),
     };
   }
 
@@ -1355,6 +1433,7 @@ export async function streamCopilotTurn(options: {
         return;
       }
       firstTextAt ??= Date.now();
+      summary.noteText(text.length);
       if (snapshot !== undefined) callbacks.onTextSnapshot!(snapshot);
       else {
         allEmittedText += text;
