@@ -150,6 +150,10 @@ export interface NativeTurnDiagnostics {
   readonly stream: { readonly firstTextMs: number | null; readonly textEvents: number; readonly receivedChars: number;
     readonly maxGapMs: number | null; readonly stallEvents: number } | null;
 }
+const NATIVE_SCENARIOS = new Set(["OfficeWebIncludedCopilot", "OfficeWebPaidCopilot", "OfficeWebPremiumConsumerCopilot"]);
+export function normalizeNativeScenario(value: unknown): string {
+  return typeof value === "string" && NATIVE_SCENARIOS.has(value) ? value : "unknown";
+}
 const NATIVE_ORIGINS = new Set(["officeweb", "DeepLeo", "TuringBot", "BotConnection", "EarlyProgress",
   "SuggestionsProviderService", "ExtensibleHintGenerator", "CreateFileExecutor"]);
 const nativeCount = (n: unknown, max = 1_000_000_000): n is number =>
@@ -161,8 +165,7 @@ const nativeObject = (v: unknown): Record<string, unknown> | null =>
 export function normalizeNativeTurnDiagnostics(value: unknown): NativeTurnDiagnostics | null {
   const d = nativeObject(value);
   if (!d) return null;
-  const scenario = typeof d.scenario === "string" && /^OfficeWeb[A-Za-z]{0,40}Copilot$/.test(d.scenario)
-    ? d.scenario : "unknown";
+  const scenario = normalizeNativeScenario(d.scenario);
   const origins = Array.isArray(d.origins)
     ? [...new Set(d.origins.slice(0,32).filter((v): v is string => typeof v === "string" && NATIVE_ORIGINS.has(v)))].sort()
     : [];
@@ -675,11 +678,11 @@ export class TurnSummary {
       const record = throttling as Record<string, unknown>;
       const used = record.numUserMessagesInConversation;
       const max = record.maxNumUserMessagesInConversation;
-      if ("numUserMessagesInConversation" in record || "maxNumUserMessagesInConversation" in record) {
-        this.conversationCounters = nativeCount(used,1_000_000) && nativeCount(max,1_000_000) && max > 0
-          ? {used,max,longDocSummaries:nativeCount(record.numLongDocSummaryUserMessagesInConversation,1_000_000)
-            ? record.numLongDocSummaryUserMessagesInConversation : null} : null;
-        this.conversation = this.conversationCounters ? `${used}/${max}` : undefined;
+      // Partial/invalid throttling updates do not erase the last complete observed pair.
+      if (nativeCount(used,1_000_000) && nativeCount(max,1_000_000) && max > 0) {
+        this.conversationCounters = {used,max,longDocSummaries:nativeCount(record.numLongDocSummaryUserMessagesInConversation,1_000_000)
+          ? record.numLongDocSummaryUserMessagesInConversation : null};
+        this.conversation = `${used}/${max}`;
       }
       const metering = record.metering;
       if (metering && typeof metering === "object") {
@@ -746,7 +749,7 @@ export class TurnSummary {
     return {
       accountDaily: this.metering.get("TotalTurnUsageDaily") ?? null,
       modelAllowances,
-      scenario: /^OfficeWeb[A-Za-z]{0,40}Copilot$/.test(this.scenario) ? this.scenario : "unknown",
+      scenario: normalizeNativeScenario(this.scenario),
       observedAt,
       diagnostics: normalizeNativeTurnDiagnostics({
         scenario:this.scenario,origins:[...this.origins],serviceVersion:this.result?.serviceVersion,
