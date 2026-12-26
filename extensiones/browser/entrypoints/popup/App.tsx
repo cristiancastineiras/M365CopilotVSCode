@@ -148,6 +148,12 @@ export default function App() {
       window.close();
     });
 
+  const openDashboard = () =>
+    run(async () => {
+      await ext().tabs.create({ url: "http://127.0.0.1:51828/dashboard" });
+      window.close();
+    });
+
   /** Fuerza el ciclo de renovación ya, sin esperar al latido ni al backoff. */
   const renew = () =>
     run(async () => {
@@ -308,6 +314,9 @@ export default function App() {
       </div>
 
       <div className="actions">
+        <button className="button" disabled={busy} onClick={openDashboard}>
+          {t("button.openDashboard")}
+        </button>
         <button className="button subtle" disabled={busy} onClick={togglePause}>
           {t(paused ? "button.resume" : "button.pause")}
         </button>
