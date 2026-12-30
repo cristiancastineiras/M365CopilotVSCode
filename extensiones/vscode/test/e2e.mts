@@ -2569,6 +2569,108 @@ async function testMultiMessageToolCall() {
   );
 }
 
+/** Regression P2: a completed delta stream must not be duplicated by a stale snapshot. */
+async function testConflictingFinalSnapshot() {
+  const server = await new Promise<{ port: number; close: () => void }>((resolve) => {
+    const wss = new WebSocketServer({ port: 0 }, () => {
+      const addr = wss.address();
+      resolve({ port: typeof addr === "object" && addr ? addr.port : 0, close: () => wss.close() });
+    });
+    wss.on("connection", (socket) => {
+      let handshaken = false;
+      socket.on("message", (data) => {
+        for (const chunk of data.toString().split(RS)) {
+          if (!chunk) continue;
+          const frame = JSON.parse(chunk);
+          if (!handshaken) {
+            handshaken = true;
+            socket.send("{}" + RS);
+            continue;
+          }
+          if (frame.target !== "chat") continue;
+          const send = (obj: unknown) => socket.send(JSON.stringify(obj) + RS);
+          setTimeout(() => {
+            send(botFrame({ text: "```", messageId: "p2" }));
+            send(deltaFrame("edit\nSEARCH\ndef scan_python_files(root: str) -> list[str]:\n"));
+            send(deltaFrame("=======\nreplacement\n>>>>>>> REPLACE\n```"));
+            // P2: server's final snapshot is shorter and loses '[str]:\n'.
+            send(botFrame({ text: "```edit\nSEARCH\ndef scan_python_files(root: str) -> list\"\"\"\n=======\nreplacement\n>>>>>>> REPLACE\n```", messageId: "p2" }));
+            send(botFrame({ messageType: "EndOfRequest" }));
+          }, 5);
+        }
+      });
+    });
+  });
+  const received: string[] = [];
+  try {
+    await streamCopilotTurn({
+      profile: makeProfile(server.port),
+      endpointBase: mockBase(server.port),
+      prompt: "P2",
+      tone: null,
+      signal: new AbortController().signal,
+      callbacks: { onText: (text) => received.push(text) },
+    });
+  } finally {
+    server.close();
+  }
+  const result = received.join("");
+  assert.equal((result.match(/```edit/g) ?? []).length, 1);
+  assert.match(result, /list\[str\]:\n/);
+  assert.doesNotMatch(result, /list"""/);
+  console.log("  ✓ P2 conflicting final snapshot does not duplicate or corrupt streamed edit");
+}
+
+
+/** Documents the P2 mitigation's limitation: conflicting corrections are ignored. */
+async function testConflictingCorrectionSnapshot() {
+  const server = await new Promise<{ port: number; close: () => void }>((resolve) => {
+    const wss = new WebSocketServer({ port: 0 }, () => {
+      const addr = wss.address();
+      resolve({ port: typeof addr === "object" && addr ? addr.port : 0, close: () => wss.close() });
+    });
+    wss.on("connection", (socket) => {
+      let handshaken = false;
+      socket.on("message", (data) => {
+        for (const chunk of data.toString().split(RS)) {
+          if (!chunk) continue;
+          const frame = JSON.parse(chunk);
+          if (!handshaken) {
+            handshaken = true;
+            socket.send("{}" + RS);
+            continue;
+          }
+          if (frame.target !== "chat") continue;
+          const send = (obj: unknown) => socket.send(JSON.stringify(obj) + RS);
+          setTimeout(() => {
+            send(botFrame({ text: "El resultado es ", messageId: "correction" }));
+            send(deltaFrame("42"));
+            send(botFrame({ text: "El resultado es 43", messageId: "correction" }));
+            send(botFrame({ messageType: "EndOfRequest" }));
+          }, 5);
+        }
+      });
+    });
+  });
+
+  const received: string[] = [];
+  try {
+    await streamCopilotTurn({
+      profile: makeProfile(server.port),
+      endpointBase: mockBase(server.port),
+      prompt: "Correction",
+      tone: null,
+      signal: new AbortController().signal,
+      callbacks: { onText: (text) => received.push(text) },
+    });
+  } finally {
+    server.close();
+  }
+
+  assert.equal(received.join(""), "El resultado es 42");
+  console.log(" ✓ P2 mitigation documents ignored retrospective snapshot corrections");
+}
+
 // ---- BizChat protocol: temporary chats, stop, account-level refusals --------
 
 /** What the web app's "Stop generating" button sends; client.ts sends the same. */
@@ -7252,6 +7354,8 @@ async function main() {
   await test401FastFail();
   await testEndpointRotation();
   await testMultiMessageToolCall();
+  await testConflictingFinalSnapshot();
+  await testConflictingCorrectionSnapshot();
   await test429Retry();
   await testAuthErrorNotRetried();
   await testModelAvailability();
