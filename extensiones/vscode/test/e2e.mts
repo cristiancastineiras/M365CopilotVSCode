@@ -4388,7 +4388,7 @@ function testChatContributions() {
   const agent = frontmatter(readFileSync(agentFile, "utf8"));
   assert.equal(agent.fields.name, M365_AGENT_NAME, "chat.open switches to the agent by this name");
   // `model` is a model's qualified name, `name (vendor)`: the always-present Auto.
-  assert.equal(agent.fields.model, `${BUILTIN_MODELS[0]!.name} (${M365_VENDOR})`);
+  assert.equal(agent.fields.model, `${M365_VENDOR}/${BUILTIN_MODELS[0]!.id}`);
   assert.ok(agent.fields.description);
   assert.equal(agent.fields.tools, undefined, "no tools list: it inherits the chat's own");
   checkVoice(agentPath, agent.body);
@@ -6745,7 +6745,13 @@ async function testModelMenuFetch() {
     assert.equal(asked.length, 2);
     for (const request of asked) {
       assert.equal(request.method, "GET");
-      assert.equal(request.url, "/m365Copilot/getgptlist?request=%7B%7D");
+      const scenario = request.headers["x-scenario"];
+      assert.equal(
+        request.url,
+        scenario === "OfficeWebPaidCopilot"
+          ? "/m365Copilot/getgptlist?request=%7B%7D&licenseType=Premium"
+          : "/m365Copilot/getgptlist?request=%7B%7D",
+      );
       assert.equal(request.headers.authorization, `Bearer ${profile.accessToken}`);
       assert.equal(request.headers.origin, "https://m365.cloud.microsoft");
     }
