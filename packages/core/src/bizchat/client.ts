@@ -14,6 +14,7 @@ import { bizChatLocale, formatMoment, t } from "./i18n";
 import { debug, redactUrl, truncate } from "./logger";
 import { noteServed, noteThrottled, THROTTLE_HOLD_MS } from "./throttle";
 import { NEAR_OUTPUT_LIMIT_CHARS } from "./toolProtocol";
+import { TurnText } from "./turnText";
 
 /** SignalR frame terminator (record separator, U+001E). */
 const RS = String.fromCharCode(0x1e);
@@ -725,30 +726,9 @@ export async function streamCopilotTurn(options: {
   let stopSent = false;
   let stopTimer: NodeJS.Timeout | undefined;
 
-  // Streaming reassembly. BizChat can split ONE answer across several bot
-  // "messages" — observed: the prose before a tool-call marker and the
-  // marker itself arrive as two separate message objects, each with its
-  // own messageId — and mixes two delivery styles per message:
-  //   - `writeAtCursor` deltas: always incremental, carry no messageId of
-  //     their own — they extend whichever message was introduced most
-  //     recently.
-  //   - `messages` snapshots: report one message's FULL text so far, keyed
-  //     by messageId — diffed against what we've already shown for THAT
-  //     message so a re-snapshot of already-delta-streamed content doesn't
-  //     double-emit.
-  // Tracking this with a single turn-wide "have we seen a delta yet?" flag
-  // (the old approach) silently drops the first snapshot chunk of every
-  // message AFTER the first one — exactly the bug that truncated
-  // `<m365_tool_call>` down to `365_tool_call>` when Claude split its
-  // answer into two messages, leaking the tool call as visible text
-  // instead of executing it. Track per messageId instead.
-  const knownMessageText = new Map<string, string>();
-  const NO_MESSAGE_ID = "__default__";
-  let currentMessageId = NO_MESSAGE_ID;
+  /** Tells what is new in each frame from what BizChat repeats (turnText.ts). */
+  const turnText = new TurnText((what, sizes) => debug(scope, what, sizes));
   let totalEmittedChars = 0;
-  // All text emitted so far, concatenated — used to detect when a new
-  // messageId carries text that was already shown under another id (#53).
-  let allEmittedText = "";
 
   const repetitionGuard = new RunawayRepetitionGuard();
 
@@ -858,18 +838,19 @@ export async function streamCopilotTurn(options: {
     const emit = (text: string) => {
       // The turn already ended (stopped early, or failed) while this frame
       // was being read: nothing more reaches the caller.
-      if (settled) return;
+      if (settled || !text) return;
+      totalEmittedChars += text.length;
       if (repetitionGuard.push(text)) {
         fail(new CopilotClientError(t("client.error.repetition")));
         return;
       }
       firstTextAt ??= Date.now();
-      allEmittedText += text;
       callbacks.onText(text);
     };
 
     /** `early`: the caller ended the turn (stopSignal) — the server is told to stop. */
     const succeed = (early = false) => {
+      if (!early) emit(turnText.finish());
       if (settled) return;
       settled = true;
       log(t("log.turnCompleted", totalEmittedChars));
@@ -878,7 +859,7 @@ export async function streamCopilotTurn(options: {
         charsReceived: charsIn,
         charsEmitted: totalEmittedChars,
         timeToFirstTextMs: firstTextAt === undefined ? null : firstTextAt - startedAt,
-        messages: knownMessageText.size,
+        messages: turnText.messageCount,
       }));
       if (totalEmittedChars === 0) log(t("log.turnEmpty"));
       else {
@@ -1075,50 +1056,14 @@ export async function streamCopilotTurn(options: {
         log(`<< ${truncate(chunk)}`);
         bumpIdle();
         handleFrame(frame, invocationId, mode, {
-          emitText: (text, isDelta, messageId) => {
-            if (isDelta) {
-              // writeAtCursor: always incremental; extends whatever
-              // message was introduced most recently.
-              const known = knownMessageText.get(currentMessageId) ?? "";
-              knownMessageText.set(currentMessageId, known + text);
-              totalEmittedChars += text.length;
-              if (text) emit(text);
-              return;
-            }
-
-            const id = messageId ?? NO_MESSAGE_ID;
-            currentMessageId = id;
-            const known = knownMessageText.get(id);
-            if (known === undefined) {
-              // First time we see THIS message: it's new (even if other
-              // messages earlier in the turn already streamed via
-              // deltas) — emit its text in full, not just a suffix.
-              // Guard: if the text was already emitted under a previous
-              // messageId (BizChat sometimes resends the same content
-              // with a different id), skip the duplicate portion (#53).
-              const duplicate =
-                text && allEmittedText.length > 0 && allEmittedText.endsWith(text);
-              knownMessageText.set(id, text);
-              if (!duplicate) {
-                totalEmittedChars += text.length;
-                if (text) emit(text);
-              }
-              return;
-            }
-            if (text.startsWith(known)) {
-              const add = text.slice(known.length);
-              knownMessageText.set(id, text);
-              totalEmittedChars += add.length;
-              if (add) emit(add);
-            } else {
-              // Rare: the snapshot doesn't extend what we've already
-              // shown for this message (edited/replaced mid-stream) —
-              // best effort, surface the new text as-is.
-              knownMessageText.set(id, text);
-              totalEmittedChars += text.length;
-              emit(text);
-            }
-          },
+          onDelta: (text) => emit(turnText.delta(text)),
+          onCursor: (messageId) => turnText.pointAt(messageId),
+          onMessage: ({ id, text, card }) =>
+            emit(
+              id !== undefined && card !== undefined
+                ? turnText.restate(id, card, text)
+                : turnText.snapshot(id, text),
+            ),
           onComplete: () => succeed(),
           onError: fail,
           onRejected: rejected,
@@ -1138,7 +1083,8 @@ export async function streamCopilotTurn(options: {
             log(t("log.disengaged"));
             fail(new CopilotDisengagedError());
           },
-          onCannedReply: (text, messageId, emitText) => {
+          onCannedReply: (message) => {
+            const { text } = message;
             // The service's own canned reply instead of the forced
             // model: that model did not run. With Auto, or after real
             // text, it is just part of the answer.
@@ -1160,7 +1106,7 @@ export async function streamCopilotTurn(options: {
               );
             } else if (tone && totalEmittedChars === 0)
               fail(new CopilotModelUnavailableError(tone, text));
-            else emitText(text, false, messageId);
+            else emit(turnText.snapshot(message.id, text));
           },
           respondPing: () => send(JSON.stringify({ type: 6 }) + RS, "SignalR ping reply"),
           onSources: (sources) => callbacks.onSources?.(sources),
@@ -1179,9 +1125,20 @@ export async function streamCopilotTurn(options: {
   });
 }
 
+/** What a frame says one bot message reads. */
+interface BotText {
+  readonly id: string | undefined;
+  readonly text: string;
+  /** The text that the next deltas extend, when the frame's cursor names this message. */
+  readonly card?: string;
+}
+
 interface FrameHandlers {
-  /** `messageId` is present only for snapshot text (`isDelta === false`); deltas carry none. */
-  emitText: (text: string, isDelta: boolean, messageId?: string) => void;
+  /** `writeAtCursor`: text for the message that the last cursor named. */
+  onDelta: (text: string) => void;
+  /** A `cursor` names the message that the next deltas extend. */
+  onCursor: (messageId: string) => void;
+  onMessage: (message: BotText) => void;
   onComplete: () => void;
   onError: (error: Error) => void;
   /** The service turned the turn down; `reason` is its own words. */
@@ -1191,11 +1148,7 @@ interface FrameHandlers {
   /** The safety filter declined to answer (`messageType: "Disengaged"`). */
   onDisengaged: () => void;
   /** A reply written by the service itself (`contentOrigin: "BotConnection"`), not by the model. */
-  onCannedReply: (
-    text: string,
-    messageId: string | undefined,
-    emitText: FrameHandlers["emitText"],
-  ) => void;
+  onCannedReply: (message: BotText) => void;
   respondPing: () => void;
   onSources: (sources: readonly WebSource[]) => void;
   /** Every payload, for the turn's summary (scores, metering, result). */
@@ -1307,16 +1260,17 @@ function handleFrame(
       return;
     }
 
+    const cursor = cursorOf(payload);
+    if (cursor) h.onCursor(cursor);
+
     // Incremental delta.
-    if (typeof payload.writeAtCursor === "string") {
-      h.emitText(payload.writeAtCursor, true);
-    }
+    if (typeof payload.writeAtCursor === "string") h.onDelta(payload.writeAtCursor);
 
     // Full message snapshots.
     const messages = payload.messages;
     if (Array.isArray(messages)) {
       for (const m of messages) {
-        const outcome = consumeBotMessage(m, mode, h);
+        const outcome = consumeBotMessage(m, mode, h, cursor);
         if (outcome === "end") {
           h.onComplete();
           return;
@@ -1330,11 +1284,25 @@ function handleFrame(
   }
 }
 
+/** The message a frame's `cursor` names: `{ j: "$['<messageId>'].adaptiveCards[0].body[0].text" }`. */
+function cursorOf(payload: Record<string, unknown>): string | undefined {
+  const path = (payload.cursor as { j?: unknown } | null | undefined)?.j;
+  return typeof path === "string" ? /^\$\['([^']+)'\]/.exec(path)?.[1] : undefined;
+}
+
+/** The text of a message's card, which is what the deltas after a cursor extend. */
+function cardText(message: Record<string, unknown>): string | undefined {
+  const cards = message.adaptiveCards as { body?: { text?: unknown }[] }[] | null | undefined;
+  const text = cards?.[0]?.body?.[0]?.text;
+  return typeof text === "string" ? text : undefined;
+}
+
 /** Returns 'text' when it emitted content, 'end'/'filtered' when the turn ends. */
 function consumeBotMessage(
   m: unknown,
   mode: TurnMode,
   h: FrameHandlers,
+  cursor: string | undefined,
 ): "text" | "end" | "filtered" | "skip" {
   if (!m || typeof m !== "object") return "skip";
   const msg = m as Record<string, unknown>;
@@ -1361,13 +1329,17 @@ function consumeBotMessage(
   // messageType and no user-facing prose — skip them.
   if (messageType !== undefined && messageType !== null) return "skip";
 
-  if (typeof msg.text === "string" && msg.text) {
-    const messageId = typeof msg.messageId === "string" ? msg.messageId : undefined;
-    if (msg.contentOrigin === "BotConnection") h.onCannedReply(msg.text, messageId, h.emitText);
-    else h.emitText(msg.text, false, messageId);
+  const id = typeof msg.messageId === "string" ? msg.messageId : undefined;
+  const text = typeof msg.text === "string" ? msg.text : "";
+  if (text && msg.contentOrigin === "BotConnection") {
+    h.onCannedReply({ id, text });
     return "text";
   }
-  return "skip";
+  // Under the cursor even an empty text counts: the message is about to be sent again.
+  const atCursor = id !== undefined && id === cursor;
+  if (!text && !atCursor) return "skip";
+  h.onMessage(atCursor ? { id, text, card: cardText(msg) ?? text } : { id, text });
+  return "text";
 }
 
 /**

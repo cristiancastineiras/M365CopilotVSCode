@@ -1,5 +1,52 @@
 # m365-copilot-vscode
 
+## 4.2.1
+
+### Patch Changes
+
+- 43f8be5: Answers no longer come out twice (#63, #53).
+
+  Since mid-December the service empties a message and sends it again, and at the end it sends a cleaned-up copy of the whole text. The extension took each copy for new text: answers came out two or three times, and the tool calls of the agent were reported as cut off and did not run. It now follows each message as it changes and only adds what is new. Thanks to @jvalenzuelasanz, who found the conflicting copies (#65).
+
+- cd7aea2: The browser extension is no longer in the Chrome Web Store. A copy installed from there no longer gets updates: remove it.
+
+  - On Chrome and Edge, use the Tampermonkey userscript, which does the same job and updates itself, or load the `.zip` of the release by hand.
+  - On Firefox nothing changes: it is still in Firefox Add-ons.
+  - The walkthrough and the guides explain each step, including the **Allow User Scripts** permission that Tampermonkey needs.
+
+- cd7aea2: The guide explains how to get past the `400 Bad Request` that the Copilot harness gives on networks whose proxy comes from a PAC script (#45). It is a VS Code bug, and a `NO_PROXY` environment variable works around it.
+- 9210ccb: Every dependency is up to date, with no known vulnerabilities. Of the ones that had any, only `ws`, the WebSocket library, travels inside the VS Code extension: a server could have used them to freeze it or crash it.
+
+  Every file of a release is now signed with its build provenance. To check that a download was built from this source: `gh attestation verify <file> --repo cristiancastineiras/M365CopilotVSCode`.
+
+- Updated dependencies [43f8be5]
+  - @m365copilot/core@4.2.1
+
+## 4.2.0
+
+### Patch Changes
+
+- The token now reaches VS Code when port 51827 cannot be opened (#57).
+
+  On Windows, Hyper-V, WSL2 and Docker reserve random port ranges on every boot. When 51827 landed in one, the local server failed with `listen EACCES: permission denied 127.0.0.1:51827` and the browser extension kept saying "VS Code is not answering", with nothing to configure.
+
+  - The local server (VS Code and the TUI) now tries `51827`, then `41827`, then `31827`, and the log says which port it is using and why the others were skipped.
+  - The browser extension and the userscript ask `/health` on the three ports and send the token to the one that answers as M365 Copilot. A port taken by another program never receives the token.
+  - A second window or a TUI still leaves the receiver to whoever already has it, instead of opening another port.
+
+  Update the browser extension (or the userscript) together with the VS Code extension: an older one only looks at 51827.
+
+- The model menu now has every model of a Microsoft 365 Copilot licence, such as the MAI models (#42).
+
+- Text that the service sends again under another message id is not shown twice (#53).
+
+- The **M365 Copilot** agent asks for its model by id, so VS Code no longer warns that it found none of its models (#45).
+
+- The VS Code extension is now licensed under the GNU AGPL-3.0, like the rest of the repository. It said MIT before; versions already published keep the licence they were released with.
+
+- Updated dependencies
+  - @m365copilot/core@4.2.0
+
 ## 4.1.0
 
 ### Minor Changes
@@ -108,7 +155,7 @@
     añade la traza (`Error: … at serviceResultError (client.ts:357)…`) tras el
     motivo; sólo queda el mensaje.
   - **Mensajes más claros:** fuera los códigos (`PerUserThrottled`, `401
-Unauthorized`, `403 Forbidden`, `429`, el código de cierre del socket) y la
+    Unauthorized`, `403 Forbidden`, `429`, el código de cierre del socket) y la
     cita repetida del servidor cuando el mensaje ya explica lo que pasa (límite de
     peticiones, cuota, licencia). Los códigos siguen en el error y en la traza del
     modo debug profundo.

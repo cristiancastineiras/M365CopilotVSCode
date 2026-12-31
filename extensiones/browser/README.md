@@ -1,6 +1,5 @@
 # M365 Copilot — browser extension
 
-[![Chrome Web Store](https://img.shields.io/chrome-web-store/v/cdeegiifkgahagfcjhedkdcfbpipffdd?label=Chrome%20Web%20Store&logo=googlechrome&logoColor=white&color=0f6cbd)](https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd)
 [![Firefox Add-ons](https://img.shields.io/amo/v/microsoft-365-copilot-vs-code?label=Firefox%20Add-ons&logo=firefoxbrowser&logoColor=white&color=0f6cbd)](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/)
 
 **English** · [Español](README.es.md)
@@ -35,19 +34,37 @@ the extension's name and description.
 
 ## Install
 
-- **Chrome:** [Chrome Web Store](https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd).
-- **Firefox:** [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/).
-- **Edge:** from the same Chrome Web Store page (the first time Edge asks you
-  to _Allow extensions from other stores_), or unzip
-  `m365-copilot-vscode-extension-edge.zip` from the
-  [releases](https://github.com/cristiancastineiras/M365CopilotVSCode/releases)
-  → `edge://extensions` → _Developer mode_ → _Load unpacked_.
+The extension is no longer in the Chrome Web Store. A copy installed from there
+no longer gets updates: remove it and use one of the two Chromium ways below.
 
-The store versions update themselves: each version arrives as soon as the
-store has reviewed it. Without a store, every release also has the zips:
+**Firefox:** install it from
+[Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/).
+It updates itself: each version arrives as soon as the store has reviewed it.
 
-- **Chrome:** unzip `m365-copilot-vscode-extension-chrome.zip` →
-  `chrome://extensions` → _Developer mode_ → _Load unpacked_.
+**Chrome, Edge, Brave and other Chromium browsers**, in either of two ways:
+
+- **The Tampermonkey userscript (recommended).** It does the same job and
+  updates itself.
+  1. Install [Tampermonkey](https://www.tampermonkey.net/).
+  2. Let it run scripts: right-click its icon → _Manage extension_ → turn on
+     _Allow User Scripts_. If your browser does not have that switch, turn on
+     _Developer mode_ in `chrome://extensions` (`edge://extensions`). Without
+     this, the script installs but never runs.
+  3. Open
+     [the userscript](https://raw.githubusercontent.com/cristiancastineiras/M365CopilotVSCode/main/extensiones/vscode/m365copilot-token.user.js)
+     and confirm the installation.
+- **The extension's `.zip`.** You load it by hand and it does not update itself.
+  1. Download `m365-copilot-vscode-extension-chrome.zip` (`-edge.zip` for Edge)
+     from the latest
+     [release](https://github.com/cristiancastineiras/M365CopilotVSCode/releases/latest)
+     and unzip it into a folder you will keep: the browser reads it from there.
+  2. Open `chrome://extensions` (`edge://extensions`) and turn on _Developer
+     mode_.
+  3. Click _Load unpacked_ and choose that folder. For a new version, replace the
+     folder's content and reload the extension on that same page.
+
+Without Firefox Add-ons, every release also has the Firefox zip:
+
 - **Firefox (temporary, no signature needed):** `about:debugging` → _This
   Firefox_ → _Load Temporary Add-on_ → choose
   `m365-copilot-vscode-extension-firefox.zip` (no need to unzip it). Firefox
@@ -113,11 +130,12 @@ pnpm typecheck
 pnpm test               # refresh policy and refresh cycle against a fake `chrome`
 ```
 
-Publishing to the Chrome Web Store and Firefox Add-ons is done by
+Publishing to Firefox Add-ons is done by
 [`release.yml`](../../.github/workflows/release.yml) on every `vX.Y.Z` tag
-(`wxt submit`; the secrets it needs are listed in the workflow). By hand:
+(`wxt submit`; the secrets it needs are listed in the workflow). The Chrome and
+Edge zips are only published on the GitHub release. By hand:
 `pnpm exec wxt submit init` once (it writes `.env.submit`, git-ignored), then
-`pnpm exec wxt submit --chrome-zip … --firefox-zip … --firefox-sources-zip …`.
+`pnpm exec wxt submit --firefox-zip … --firefox-sources-zip …`.
 
 Stack: [WXT](https://wxt.dev/) + React 18 + TypeScript. The shared contract with
 VS Code (port, paths, profile types, JWT helpers) lives in

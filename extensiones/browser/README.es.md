@@ -1,6 +1,5 @@
 # M365 Copilot — extensión de navegador
 
-[![Chrome Web Store](https://img.shields.io/chrome-web-store/v/cdeegiifkgahagfcjhedkdcfbpipffdd?label=Chrome%20Web%20Store&logo=googlechrome&logoColor=white&color=0f6cbd)](https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd)
 [![Firefox Add-ons](https://img.shields.io/amo/v/microsoft-365-copilot-vs-code?label=Firefox%20Add-ons&logo=firefoxbrowser&logoColor=white&color=0f6cbd)](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/)
 
 [English](README.md) · **Español**
@@ -36,19 +35,41 @@ navegador), igual que el nombre y la descripción de la extensión.
 
 ## Instalación
 
-- **Chrome:** [Chrome Web Store](https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd).
-- **Firefox:** [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/).
-- **Edge:** desde la misma ficha de la Chrome Web Store (la primera vez Edge
-  pide _Permitir extensiones de otras tiendas_), o descomprime
-  `m365-copilot-vscode-extension-edge.zip` de las
-  [releases](https://github.com/cristiancastineiras/M365CopilotVSCode/releases)
-  → `edge://extensions` → _Modo de desarrollador_ → _Cargar descomprimida_.
+La extensión ya no está en la Chrome Web Store. Una copia instalada desde ahí
+ya no recibe actualizaciones: quítala y usa una de las dos formas para Chromium
+de abajo.
 
-Desde la tienda se actualiza sola: cada versión llega en cuanto la tienda
-termina de revisarla. Sin tienda, cada release trae también los zips:
+**Firefox:** instálala desde
+[Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/).
+Se actualiza sola: cada versión llega en cuanto la tienda termina de revisarla.
 
-- **Chrome:** descomprime `m365-copilot-vscode-extension-chrome.zip` →
-  `chrome://extensions` → _Modo de desarrollador_ → _Cargar descomprimida_.
+**Chrome, Edge, Brave y otros navegadores Chromium**, de una de estas dos formas:
+
+- **El userscript de Tampermonkey (recomendado).** Hace lo mismo y se actualiza
+  solo.
+  1. Instala [Tampermonkey](https://www.tampermonkey.net/).
+  2. Déjale ejecutar scripts: clic derecho en su icono → _Gestionar extensión_ →
+     activa _Permitir secuencias de comandos del usuario_. Si tu navegador no
+     tiene ese interruptor, activa el _Modo Desarrollador_ en
+     `chrome://extensions` (`edge://extensions`). Sin esto, el script se instala
+     pero nunca se ejecuta.
+  3. Abre
+     [el userscript](https://raw.githubusercontent.com/cristiancastineiras/M365CopilotVSCode/main/extensiones/vscode/m365copilot-token.user.js)
+     y confirma la instalación.
+- **El `.zip` de la extensión.** Se carga a mano y no se actualiza solo.
+  1. Descarga `m365-copilot-vscode-extension-chrome.zip` (`-edge.zip` para Edge)
+     de la última
+     [release](https://github.com/cristiancastineiras/M365CopilotVSCode/releases/latest)
+     y descomprímelo en una carpeta que vayas a conservar: el navegador la lee
+     desde ahí.
+  2. Abre `chrome://extensions` (`edge://extensions`) y activa el _Modo
+     Desarrollador_.
+  3. Pulsa _Cargar descomprimida_ y elige esa carpeta. Para pasar a una versión
+     nueva, sustituye el contenido de la carpeta y recarga la extensión en esa
+     misma página.
+
+Sin Firefox Add-ons, cada release trae también el zip de Firefox:
+
 - **Firefox (temporal, sin firma):** `about:debugging` → _Este Firefox_ →
   _Cargar complemento temporal_ → elige
   `m365-copilot-vscode-extension-firefox.zip` (no hace falta descomprimirlo).
@@ -116,11 +137,12 @@ pnpm typecheck
 pnpm test               # política y ciclo de renovación contra un `chrome` falso
 ```
 
-La publicación en la Chrome Web Store y en Firefox Add-ons la hace
+La publicación en Firefox Add-ons la hace
 [`release.yml`](../../.github/workflows/release.yml) con cada tag `vX.Y.Z`
-(`wxt submit`; los secrets que necesita están listados en el workflow). A mano:
+(`wxt submit`; los secrets que necesita están listados en el workflow). Los zips
+de Chrome y Edge sólo se publican en la release de GitHub. A mano:
 `pnpm exec wxt submit init` una vez (escribe `.env.submit`, ignorado por git) y
-luego `pnpm exec wxt submit --chrome-zip … --firefox-zip … --firefox-sources-zip …`.
+luego `pnpm exec wxt submit --firefox-zip … --firefox-sources-zip …`.
 
 Stack: [WXT](https://wxt.dev/) + React 18 + TypeScript. El contrato compartido
 con VS Code (puerto, rutas, tipos del perfil, utilidades de JWT) vive en

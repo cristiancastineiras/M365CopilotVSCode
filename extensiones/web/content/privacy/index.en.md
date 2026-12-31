@@ -36,7 +36,7 @@ The popup's **Copy token** action places the credential on the clipboard only wh
 
 ## Limited use
 
-The extension's use and transfer of user data are limited to its disclosed, user-facing authentication connection, token renewal and requested sign-out, in accordance with the Chrome Web Store User Data Policy's Limited Use requirements. Captured data is not sold, used for targeted advertising, used for unrelated profiling, or used to determine creditworthiness or make lending decisions.
+The extension's use and transfer of user data are limited to its disclosed, user-facing authentication connection, token renewal and requested sign-out. Captured data is not sold, used for targeted advertising, used for unrelated profiling, or used to determine creditworthiness or make lending decisions.
 
 The browser extension does not provide a developer-operated service for people to inspect captured profiles or chat messages. Users must not submit tokens, cookies or private messages in public support reports.
 

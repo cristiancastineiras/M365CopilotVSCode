@@ -1,5 +1,33 @@
 # @m365copilot/core
 
+## 4.2.1
+
+### Patch Changes
+
+- 43f8be5: Answers no longer come out twice (#63, #53).
+
+  Since mid-December the service empties a message and sends it again, and at the end it sends a cleaned-up copy of the whole text. The extension took each copy for new text: answers came out two or three times, and the tool calls of the agent were reported as cut off and did not run. It now follows each message as it changes and only adds what is new. Thanks to @jvalenzuelasanz, who found the conflicting copies (#65).
+
+## 4.2.0
+
+### Patch Changes
+
+- The token now reaches VS Code when port 51827 cannot be opened (#57).
+
+  On Windows, Hyper-V, WSL2 and Docker reserve random port ranges on every boot. When 51827 landed in one, the local server failed with `listen EACCES: permission denied 127.0.0.1:51827` and the browser extension kept saying "VS Code is not answering", with nothing to configure.
+
+  - The local server (VS Code and the TUI) now tries `51827`, then `41827`, then `31827`, and the log says which port it is using and why the others were skipped.
+  - The browser extension and the userscript ask `/health` on the three ports and send the token to the one that answers as M365 Copilot. A port taken by another program never receives the token.
+  - A second window or a TUI still leaves the receiver to whoever already has it, instead of opening another port.
+
+  Update the browser extension (or the userscript) together with the VS Code extension: an older one only looks at 51827.
+
+- The model menu now has every model of a Microsoft 365 Copilot licence, such as the MAI models (#42).
+
+- Text that the service sends again under another message id is not shown twice (#53).
+
+- With Copilot Studio open in the same browser, its token no longer replaces the one that Copilot's chat needs (#61).
+
 ## 4.1.0
 
 ### Minor Changes
@@ -67,7 +95,7 @@
     añade la traza (`Error: … at serviceResultError (client.ts:357)…`) tras el
     motivo; sólo queda el mensaje.
   - **Mensajes más claros:** fuera los códigos (`PerUserThrottled`, `401
-Unauthorized`, `403 Forbidden`, `429`, el código de cierre del socket) y la
+    Unauthorized`, `403 Forbidden`, `429`, el código de cierre del socket) y la
     cita repetida del servidor cuando el mensaje ya explica lo que pasa (límite de
     peticiones, cuota, licencia). Los códigos siguen en el error y en la traza del
     modo debug profundo.

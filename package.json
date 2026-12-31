@@ -16,18 +16,18 @@
     "package:browser": "pnpm --filter m365-copilot-vscode-extension zip && pnpm --filter m365-copilot-vscode-extension zip:edge && pnpm --filter m365-copilot-vscode-extension zip:firefox",
     "package:vscode": "pnpm --filter m365-copilot-vscode package",
     "changeset": "changeset",
-    "version-packages": "changeset version",
+    "version-packages": "changeset version && turbo run userscript",
     "release-notes": "node scripts/release-notes.mjs"
   },
   "devDependencies": {
-    "@changesets/cli": "^2.31.1",
-    "oxfmt": "^0.73.0",
-    "oxlint": "^1.87.0",
-    "turbo": "^2.11.8",
+    "@changesets/cli": "^3.2.0",
+    "oxfmt": "^0.85.0",
+    "oxlint": "^1.100.0",
+    "turbo": "^2.11.18",
     "typescript": "^7.0.2"
   },
   "engines": {
     "node": ">=22.18.0"
   },
-  "packageManager": "pnpm@10.28.2"
+  "packageManager": "pnpm@10.34.10"
 }

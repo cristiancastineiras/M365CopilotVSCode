@@ -101,8 +101,17 @@ export async function buildUserscript() {
       logLevel: "warn",
       tsconfig: join(ROOT, "userscript", "tsconfig.json"),
       deps: { alwaysBundle: ["@m365copilot/core"] },
-      // Inlining leaves each exported constant declared but unused in the file users read.
-      inputOptions: { optimization: { inlineConst: false } },
+      inputOptions: {
+        // Inlining leaves each exported constant declared but unused in the file users read.
+        optimization: { inlineConst: false },
+        // An import that does not resolve (@m365copilot/core not built yet) is only a warning
+        // for the bundler, and the userscript it leaves is broken: every user would get it.
+        onLog(level, log, handler) {
+          if (log.code === "UNRESOLVED_IMPORT")
+            throw new Error(`${log.message}\nRun \`pnpm build\`.`);
+          handler(level, log);
+        },
+      },
       banner: metadata(version),
     });
     const [file] = (await import("node:fs"))

@@ -4,11 +4,10 @@
 [![Instalaciones](https://flat.badgen.net/vs-marketplace/i/m365-copilot-vscode.m365-copilot-vscode?label=instalaciones&color=0f6cbd)](https://marketplace.visualstudio.com/items?itemName=m365-copilot-vscode.m365-copilot-vscode)
 [![Descargas](https://flat.badgen.net/vs-marketplace/d/m365-copilot-vscode.m365-copilot-vscode?label=descargas&color=0f6cbd)](https://marketplace.visualstudio.com/items?itemName=m365-copilot-vscode.m365-copilot-vscode)
 [![Valoración](https://flat.badgen.net/vs-marketplace/rating/m365-copilot-vscode.m365-copilot-vscode?label=valoraci%C3%B3n&color=0f6cbd)](https://marketplace.visualstudio.com/items?itemName=m365-copilot-vscode.m365-copilot-vscode&ssr=false#review-details)
-[![Chrome Web Store](https://img.shields.io/chrome-web-store/v/cdeegiifkgahagfcjhedkdcfbpipffdd?label=Chrome%20Web%20Store&logo=googlechrome&logoColor=white&color=0f6cbd)](https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd)
 [![Firefox Add-ons](https://img.shields.io/amo/v/microsoft-365-copilot-vs-code?label=Firefox%20Add-ons&logo=firefoxbrowser&logoColor=white&color=0f6cbd)](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/)
 
 [![Última versión](https://img.shields.io/github/v/release/cristiancastineiras/M365CopilotVSCode?label=versi%C3%B3n&logo=github&color=24292f)](https://github.com/cristiancastineiras/M365CopilotVSCode/releases/latest)
-[![Compilación](https://img.shields.io/github/actions/workflow/status/cristiancastineiras/M365CopilotVSCode/release.yml?label=compilaci%C3%B3n&logo=githubactions&logoColor=white)](https://github.com/cristiancastineiras/M365CopilotVSCode/actions/workflows/release.yml)
+[![Compilación](https://img.shields.io/github/actions/workflow/status/cristiancastineiras/M365CopilotVSCode/ci.yml?branch=main&label=compilaci%C3%B3n&logo=githubactions&logoColor=white)](https://github.com/cristiancastineiras/M365CopilotVSCode/actions/workflows/ci.yml)
 [![Descargas en GitHub](https://img.shields.io/github/downloads/cristiancastineiras/M365CopilotVSCode/total?label=descargas%20en%20GitHub&logo=github&color=24292f)](https://github.com/cristiancastineiras/M365CopilotVSCode/releases)
 [![Estrellas](https://img.shields.io/github/stars/cristiancastineiras/M365CopilotVSCode?label=estrellas&logo=github&color=e3b341&style=flat)](https://github.com/cristiancastineiras/M365CopilotVSCode/stargazers)
 [![Incidencias](https://img.shields.io/github/issues/cristiancastineiras/M365CopilotVSCode?label=incidencias&logo=github)](https://github.com/cristiancastineiras/M365CopilotVSCode/issues)
@@ -42,7 +41,7 @@ disponible en **inglés y español**.
   Microsoft 365), una licencia de Microsoft 365 Copilot (más modelos) o una
   suscripción Microsoft 365 Personal o Familia. Sin clave de API.
 - **Instalación:** [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=m365-copilot-vscode.m365-copilot-vscode)
-  · [Chrome Web Store](https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd)
+  · [Userscript de Tampermonkey (Chrome y Edge)](https://raw.githubusercontent.com/cristiancastineiras/M365CopilotVSCode/main/extensiones/vscode/m365copilot-token.user.js)
   · [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/)
   · [Releases de GitHub](https://github.com/cristiancastineiras/M365CopilotVSCode/releases/latest)
 
@@ -74,10 +73,10 @@ disponible en **inglés y español**.
 └── pnpm-workspace.yaml
 ```
 
-| Paquete                | Documentación                                                                  |
-| ---------------------- | ------------------------------------------------------------------------------ |
-| Extensión de VS Code   | [README](extensiones/vscode/README.es.md) · [guía](extensiones/vscode/Guia.md) |
-| Extensión de navegador | [README](extensiones/browser/README.es.md) · instálala desde la [Chrome Web Store](https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd) o [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/) |
+| Paquete                | Documentación                                                                                                                                                                                                                                                                                                                                                  |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Extensión de VS Code   | [README](extensiones/vscode/README.es.md) · [guía](extensiones/vscode/Guia.md)                                                                                                                                                                                                                                                                                 |
+| Extensión de navegador | [README](extensiones/browser/README.es.md) · instálala desde [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/). En Chrome y Edge, usa el [userscript de Tampermonkey](extensiones/browser/README.es.md#instalación) o el `.zip` de las [releases](https://github.com/cristiancastineiras/M365CopilotVSCode/releases). |
 
 ## Primeros pasos
 
@@ -124,13 +123,22 @@ los tres paquetes suben siempre juntos.
 
 ```bash
 pnpm changeset          # describe el cambio
-pnpm version-packages   # sube versiones + CHANGELOGs
-git commit -am "chore: release vX.Y.Z" && git tag vX.Y.Z && git push --follow-tags
+pnpm version-packages   # sube versiones, CHANGELOGs y el userscript
+git commit -am "chore: release vX.Y.Z" && git push origin main
+git tag vX.Y.Z && git push origin vX.Y.Z   # con el CI de main en verde
 ```
 
-El push del tag lanza `.github/workflows/release.yml`, que compila todo y publica
-una release de GitHub con el `.vsix` y los zips del navegador. Después publica
-el `.vsix` en el VS Code Marketplace (Microsoft Entra ID mediante OIDC de
-GitHub, sin PAT) y manda la extensión de navegador a revisión en la Chrome Web
-Store y en Firefox Add-ons (cada tienda sólo si tiene sus secrets; el workflow
-los lista).
+El push del tag lanza `.github/workflows/release.yml`, que prueba y compila todo
+y publica una release de GitHub con el `.vsix`, los zips del navegador y el
+userscript. Después publica el `.vsix` en el VS Code Marketplace (Trusted
+Publishing, sin claves) y manda la extensión de navegador a revisión a Firefox
+Add-ons (sólo si tiene sus secrets; el workflow los lista). Si falla una tienda,
+_Re-run failed jobs_ repite sólo esa, con los mismos archivos. Chrome y Edge no
+tienen tienda: ver [Instalación](extensiones/browser/README.es.md#instalación).
+
+Cada archivo de una release va firmado con su procedencia. Para comprobar que
+una descarga se compiló aquí, a partir de este código:
+
+```bash
+gh attestation verify <archivo> --repo cristiancastineiras/M365CopilotVSCode
+```

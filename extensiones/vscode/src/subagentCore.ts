@@ -16,6 +16,7 @@ import {
   buildToolProtocolReminder,
   renderCallFor,
   ToolCallDecoder,
+  debug,
   type DecodedToolCall,
   type OfferedTool,
   type ToolCatalog,
@@ -367,6 +368,7 @@ export async function runToolLoop(params: ToolLoopParams): Promise<ToolLoopResul
         },
       });
       conversation.isStartOfSession = false;
+      debug("subagent", `tool decoder: ${decoder.trace}`);
       decoder.finish();
     } catch (error) {
       held.flush();

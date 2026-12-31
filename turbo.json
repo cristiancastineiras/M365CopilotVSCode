@@ -12,6 +12,12 @@
       // releases/ entera tal como estaba al cachearse: volvían .vsix viejos.
       "outputs": ["dist/**", ".output/**", "*.user.js"]
     },
+    // El userscript lleva dentro la versión y el código de core: `version-packages`
+    // lo regenera después de subir las versiones.
+    "userscript": {
+      "dependsOn": ["^build"],
+      "outputs": ["*.user.js"]
+    },
     "typecheck": {
       "dependsOn": ["^build"]
     },

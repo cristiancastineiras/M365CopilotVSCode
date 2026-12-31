@@ -51,32 +51,32 @@ other = "Install from Marketplace"
 other = "Download .vsix"
 [dl_cmd_label]
 other = "Or paste this in VS Code (Ctrl+P):"
-[dl_browser_title]
-other = "Browser extension"
-[dl_browser_text]
-other = "Captures your Copilot session token and keeps it renewed in VS Code. Recommended."
-[dl_chrome]
-other = "Chrome Web Store"
-[dl_edge]
-other = "Edge (.zip)"
-[dl_firefox]
-other = "Firefox Add-ons"
-[dl_browser_hint]
-other = "From the store it updates itself. Edge also installs it from the Chrome Web Store, or unzip the .zip and load it unpacked."
-[dl_userscript_title]
-other = "Userscript (alternative)"
-[dl_userscript_text]
-other = "The same capture as a Tampermonkey or Violentmonkey script, for browsers where you cannot load extensions."
+[dl_chromium_title]
+other = "On Chrome and Edge"
+[dl_chromium_text]
+other = "The userscript captures your Copilot session token and keeps it renewed in VS Code. It updates itself."
 [dl_userscript]
 other = "Install the userscript"
+[dl_chromium_zip]
+other = "Extension (.zip)"
+[dl_chromium_hint]
+other = "Install [Tampermonkey](https://www.tampermonkey.net/) first and turn on **Allow User Scripts** for it. The extension does the same job, but you load and update the `.zip` by hand."
+[dl_firefox_title]
+other = "On Firefox"
+[dl_firefox_text]
+other = "The browser extension captures your Copilot session token and keeps it renewed in VS Code. It updates itself."
+[dl_firefox]
+other = "Firefox Add-ons"
+[dl_firefox_hint]
+other = "Firefox 140 or later. The userscript works here too."
 [dl_requirements_title]
 other = "What you need"
 [dl_req_vscode]
 other = "VS Code 1.104 or later"
 [dl_req_account]
-other = "A Microsoft 365 account with a Copilot licence"
+other = "A Microsoft 365 account with Copilot Chat"
 [dl_req_browser]
-other = "Chrome, Edge or Firefox 140+ (or Tampermonkey)"
+other = "Chrome or Edge with Tampermonkey, or Firefox 140+"
 
 [shot_caption_note]
 other = "Screenshots of VS Code in English. The extension follows VS Code's language, English or Spanish."
@@ -130,12 +130,10 @@ other = "Marketplace installs"
 other = "GitHub downloads"
 [stats_vsix]
 other = "Marketplace .vsix downloads"
-[stats_chrome]
-other = "Chrome Web Store users"
 [stats_firefox]
 other = "Firefox Add-ons users"
 [stats_note]
-other = "Live from the VS Code Marketplace, GitHub, the Chrome Web Store (through shields.io) and Firefox Add-ons. The Marketplace and GitHub count installs and downloads, not people, and leave out updates; the browser stores only publish how many people use the extension now."
+other = "Live from the VS Code Marketplace, GitHub and Firefox Add-ons. The Marketplace and GitHub count installs and downloads, not people, and leave out updates; Firefox Add-ons only publishes how many people use the extension now."
 [stats_chart_title]
 other = "GitHub downloads per release"
 [stats_chart_sub]

@@ -51,32 +51,32 @@ other = "Instalar desde Marketplace"
 other = "Descargar .vsix"
 [dl_cmd_label]
 other = "O pega esto en VS Code (Ctrl+P):"
-[dl_browser_title]
-other = "Extensión de navegador"
-[dl_browser_text]
-other = "Captura el token de tu sesión de Copilot y lo mantiene renovado en VS Code. Recomendada."
-[dl_chrome]
-other = "Chrome Web Store"
-[dl_edge]
-other = "Edge (.zip)"
-[dl_firefox]
-other = "Firefox Add-ons"
-[dl_browser_hint]
-other = "Desde la tienda se actualiza sola. Edge también la instala desde la Chrome Web Store, o descomprime el .zip y cárgalo sin empaquetar."
-[dl_userscript_title]
-other = "Userscript (alternativa)"
-[dl_userscript_text]
-other = "La misma captura como script de Tampermonkey o Violentmonkey, para navegadores donde no puedes cargar extensiones."
+[dl_chromium_title]
+other = "En Chrome y Edge"
+[dl_chromium_text]
+other = "El userscript captura el token de tu sesión de Copilot y lo mantiene renovado en VS Code. Se actualiza solo."
 [dl_userscript]
 other = "Instalar el userscript"
+[dl_chromium_zip]
+other = "Extensión (.zip)"
+[dl_chromium_hint]
+other = "Antes instala [Tampermonkey](https://www.tampermonkey.net/) y actívale **Permitir secuencias de comandos del usuario**. La extensión hace lo mismo, pero el `.zip` se carga y se actualiza a mano."
+[dl_firefox_title]
+other = "En Firefox"
+[dl_firefox_text]
+other = "La extensión de navegador captura el token de tu sesión de Copilot y lo mantiene renovado en VS Code. Se actualiza sola."
+[dl_firefox]
+other = "Firefox Add-ons"
+[dl_firefox_hint]
+other = "Firefox 140 o posterior. El userscript también funciona aquí."
 [dl_requirements_title]
 other = "Qué necesitas"
 [dl_req_vscode]
 other = "VS Code 1.104 o posterior"
 [dl_req_account]
-other = "Una cuenta de Microsoft 365 con licencia de Copilot"
+other = "Una cuenta de Microsoft 365 con Copilot Chat"
 [dl_req_browser]
-other = "Chrome, Edge o Firefox 140+ (o Tampermonkey)"
+other = "Chrome o Edge con Tampermonkey, o Firefox 140+"
 
 [shot_caption_note]
 other = "Capturas de VS Code en inglés. La extensión sigue el idioma de VS Code, inglés o español."
@@ -130,12 +130,10 @@ other = "Instalaciones en Marketplace"
 other = "Descargas en GitHub"
 [stats_vsix]
 other = "Descargas del .vsix en Marketplace"
-[stats_chrome]
-other = "Usuarios en Chrome Web Store"
 [stats_firefox]
 other = "Usuarios en Firefox Add-ons"
 [stats_note]
-other = "En directo desde VS Code Marketplace, GitHub, Chrome Web Store (a través de shields.io) y Firefox Add-ons. Marketplace y GitHub cuentan instalaciones y descargas, no personas, y dejan fuera las actualizaciones; las tiendas de navegador solo publican cuántas personas usan la extensión ahora."
+other = "En directo desde VS Code Marketplace, GitHub y Firefox Add-ons. Marketplace y GitHub cuentan instalaciones y descargas, no personas, y dejan fuera las actualizaciones; Firefox Add-ons solo publica cuántas personas usan la extensión ahora."
 [stats_chart_title]
 other = "Descargas de GitHub por versión"
 [stats_chart_sub]

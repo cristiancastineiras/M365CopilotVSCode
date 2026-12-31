@@ -27,8 +27,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Hugo «extended»: hace falta para convertir las capturas a WebP.
-  HUGO_VERSION: 0.168.0
+  # Hugo «extended»: hace falta para convertir las capturas a WebP. Al cambiar la versión hay que cambiar
+  # también su huella: la de hugo_extended_<versión>_linux-amd64.tar.gz en el checksums.txt de su release.
+  HUGO_VERSION: 0.169.0
+  HUGO_SHA256: c41672a0725d307758a132bc94a962e59760eb33f9ba08c991b81f9881d6fa7d
 
 jobs:
   build:
@@ -37,19 +39,18 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # Historial completo: enableGitInfo pone en el sitemap y en los datos estructurados la fecha del
           # último commit de cada página, y con un clon superficial todas tendrían la del último.
           fetch-depth: 0
 
       - name: Instalar Hugo
         run: |
-          base="https://github.com/gohugoio/hugo/releases/download/v${HUGO_VERSION}"
           file="hugo_extended_${HUGO_VERSION}_linux-amd64.tar.gz"
-          curl -fsSLO "${base}/${file}"
-          curl -fsSLO "${base}/hugo_${HUGO_VERSION}_checksums.txt"
-          grep " ${file}\$" "hugo_${HUGO_VERSION}_checksums.txt" | sha256sum -c -
+          curl -fsSLO "https://github.com/gohugoio/hugo/releases/download/v${HUGO_VERSION}/${file}"
+          echo "${HUGO_SHA256}  ${file}" | sha256sum -c -
           sudo tar -xzf "${file}" -C /usr/local/bin hugo
           hugo version
 
@@ -58,7 +59,7 @@ jobs:
       - name: Configurar Pages
         id: pages
         if: github.event_name != 'pull_request'
-        uses: actions/configure-pages@v6
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Compilar
         working-directory: extensiones/web
@@ -71,7 +72,7 @@ jobs:
 
       - name: Subir el artefacto
         if: github.event_name != 'pull_request'
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: _site
 
@@ -81,15 +82,15 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     permissions:
-      pages: write
-      id-token: write
+      pages: write # publicar la web
+      id-token: write # demostrar a Pages que sale de este workflow
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Desplegar
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
       # IndexNow (https://www.indexnow.org): avisa a Bing (y por él a Copilot y a otros buscadores que lo
       # comparten) de qué páginas hay, para que las reindexe en minutos y no en semanas. La clave no es

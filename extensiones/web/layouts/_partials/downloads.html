@@ -18,23 +18,24 @@
     <div class="cmd"><code>{{ $cmd }}</code><button type="button" class="copy" data-goatcounter-click="dl-copy-cmd" data-copy="{{ $cmd }}" data-done="{{ i18n "btn_copied" }}">{{ i18n "btn_copy" }}</button></div>
   </article>
 
+  {{- /* La pieza del navegador, una tarjeta por navegador: las dos son el paso 2. */}}
   <article class="card dl-card">
-    <div class="dl-head"><span class="chip">2</span><img class="px-logo" src="{{ "pixel/m365.svg" | relURL }}" width="32" height="32" alt=""><h3>{{ i18n "dl_browser_title" }}</h3></div>
-    <p>{{ i18n "dl_browser_text" }}</p>
+    <div class="dl-head"><span class="chip">2</span>{{ partial "icon.html" "script" }}<h3>{{ i18n "dl_chromium_title" }}</h3></div>
+    <p>{{ i18n "dl_chromium_text" }}</p>
     <div class="actions">
-      <a class="btn btn-primary" href="{{ site.Params.chromeStore }}" rel="noopener" data-goatcounter-click="dl-chrome">{{ i18n "dl_chrome" }}</a>
-      <a class="btn btn-primary" href="{{ site.Params.firefoxStore }}" rel="noopener" data-goatcounter-click="dl-firefox">{{ i18n "dl_firefox" }}</a>
-      <a class="btn btn-secondary" href="{{ $dl }}/m365-copilot-vscode-extension-edge.zip" rel="noopener" data-goatcounter-click="dl-edge">{{ i18n "dl_edge" }}</a>
+      <a class="btn btn-primary" href="https://raw.githubusercontent.com/{{ site.Params.repo }}/main/extensiones/vscode/m365copilot-token.user.js" rel="noopener" data-goatcounter-click="dl-userscript">{{ partial "icon.html" "download" }}{{ i18n "dl_userscript" }}</a>
+      <a class="btn btn-secondary" href="{{ $dl }}/m365-copilot-vscode-extension-chrome.zip" rel="noopener" data-goatcounter-click="dl-chromium-zip">{{ i18n "dl_chromium_zip" }}</a>
     </div>
-    <p class="muted small">{{ i18n "dl_browser_hint" }}</p>
+    <p class="muted small">{{ i18n "dl_chromium_hint" | markdownify }}</p>
   </article>
 
   <article class="card dl-card">
-    <div class="dl-head"><span class="chip alt">{{ partial "icon.html" "plus" }}</span>{{ partial "icon.html" "script" }}<h3>{{ i18n "dl_userscript_title" }}</h3></div>
-    <p>{{ i18n "dl_userscript_text" }}</p>
+    <div class="dl-head"><span class="chip">2</span>{{ partial "icon.html" "browser" }}<h3>{{ i18n "dl_firefox_title" }}</h3></div>
+    <p>{{ i18n "dl_firefox_text" }}</p>
     <div class="actions">
-      <a class="btn btn-secondary" href="https://raw.githubusercontent.com/{{ site.Params.repo }}/main/extensiones/vscode/m365copilot-token.user.js" rel="noopener" data-goatcounter-click="dl-userscript">{{ partial "icon.html" "download" }}{{ i18n "dl_userscript" }}</a>
+      <a class="btn btn-primary" href="{{ site.Params.firefoxStore }}" rel="noopener" data-goatcounter-click="dl-firefox">{{ partial "icon.html" "download" }}{{ i18n "dl_firefox" }}</a>
     </div>
+    <p class="muted small">{{ i18n "dl_firefox_hint" }}</p>
   </article>
 </div>
 <p class="dl-meta">
