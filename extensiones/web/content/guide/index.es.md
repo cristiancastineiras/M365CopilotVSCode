@@ -2,16 +2,16 @@
 title: "Cómo usar M365 Copilot en VS Code: guía paso a paso"
 heading: "Usa M365 Copilot en VS Code, paso a paso"
 slug: guia
-description: "Instala la extensión de VS Code y la de navegador, conéctalas con un mensaje y empieza a chatear, editar y hacer commits con Microsoft 365 Copilot."
+description: "Instala la extensión de VS Code y su pieza del navegador, conéctalas con un mensaje y empieza a chatear, editar y hacer commits con Microsoft 365 Copilot."
 ---
 
 ## Qué necesitas
 
 - **VS Code 1.104 o posterior.**
-- **Una cuenta de Microsoft 365 con licencia de Copilot.** Si no la tienes, el servicio responde con un error de licencia y la extensión te lo dice; pregunta a tu administrador de Microsoft 365.
-- **Chrome, Edge o Firefox 140+** para la extensión de navegador (o Tampermonkey, mira el [paso 6](#6-sin-extensión-de-navegador-dos-alternativas)).
+- **Una cuenta de Microsoft 365 con Copilot Chat.** Las de trabajo y educativas lo traen con Microsoft 365, y las suscripciones Personal y Familia también sirven. No hace falta una licencia de Microsoft 365 Copilot: añade más modelos. Si tu cuenta no tiene Copilot, la extensión te lo dice.
+- **Chrome, Edge o Firefox 140+.** Si no puedes instalar nada en el navegador, [pega el token a mano](#6-pega-el-token-a-mano).
 
-El pack tiene dos piezas. La **extensión de VS Code** añade el chat, los modelos y las acciones del editor. La **extensión de navegador** lee el token de sesión que ya usa la aplicación web de Microsoft 365 Copilot y se lo envía a VS Code, así que nunca copias y pegas un token.
+El pack tiene dos piezas. La **extensión de VS Code** añade el chat, los modelos y las acciones del editor. La **pieza del navegador**, un userscript o una extensión, lee el token de sesión que ya usa la aplicación web de Microsoft 365 Copilot y se lo envía a VS Code, así que nunca copias y pegas un token.
 
 {{< note >}}
 Las capturas de VS Code están hechas con la interfaz en inglés; la extensión, en cambio, sigue el idioma de VS Code (inglés o español).
@@ -26,21 +26,29 @@ Elige una opción:
 
 Al terminar aparece un elemento **M365** en la barra de estado (abajo a la derecha). Su icono te dice de un vistazo si VS Code tiene un token válido.
 
-## 2. Instala la extensión de navegador
+## 2. Instala la pieza del navegador
 
-- **Chrome:** instálala desde la [Chrome Web Store](https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd).
-- **Edge:** desde la misma ficha de la Chrome Web Store (la primera vez, Edge te pide **Permitir extensiones de otras tiendas**).
-- **Firefox:** instálala desde [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/).
+### Chrome, Edge y otros navegadores Chromium
 
-¿No puedes usar las tiendas? La [página de descargas](../descarga/#sin-tienda) explica cómo cargar el `.zip` de la release.
+Usa el userscript. Se actualiza solo.
+
+1. Instala [Tampermonkey](https://www.tampermonkey.net/).
+2. Déjale ejecutar scripts: clic derecho en su icono, elige **Gestionar extensión** y activa **Permitir secuencias de comandos del usuario**. Si tu navegador no tiene ese interruptor, activa el **Modo Desarrollador** en `chrome://extensions` (o `edge://extensions`).
+3. [Instala el userscript](https://raw.githubusercontent.com/cristiancastineiras/M365CopilotVSCode/main/extensiones/vscode/m365copilot-token.user.js): se abre Tampermonkey y te pide confirmarlo.
+
+Si prefieres la extensión, carga a mano su `.zip`: la [página de descargas](../descarga/#chrome-edge-y-otros-navegadores-chromium) explica cómo. Ya no está en la Chrome Web Store.
+
+### Firefox
+
+Instala la extensión desde [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/). Se actualiza sola.
 
 ## 3. Conecta con un solo mensaje
 
 1. Abre [Microsoft 365 Copilot](https://m365.cloud.microsoft/chat/) e inicia sesión.
-2. Envía cualquier mensaje en el chat.
-3. Abre el popup de la extensión. Cuando todo está en verde, VS Code ya tiene tu token.
+2. Envía cualquier mensaje en el chat. Con el userscript, la primera vez Tampermonkey pide permiso para conectarse a `localhost`: elige **Permitir siempre**, es VS Code.
+3. Mira el popup de la extensión, o el panel del userscript en la esquina de la página. Cuando dice **Conectado con VS Code**, VS Code ya tiene tu token.
 
-{{< shot narrow="true" src="popup-es.png" alt="Popup de la extensión de navegador: conectado con VS Code, token válido 47 minutos más, renovación automática" caption="Verde significa conectado. El token se renueva solo mientras haya una pestaña de Microsoft 365 abierta." >}}
+{{< shot narrow="true" src="popup-es.png" alt="Popup de la extensión de navegador: conectado con VS Code, token válido 47 minutos más, renovación automática" caption="El popup de la extensión, conectado. El token se renueva solo mientras haya una pestaña de Microsoft 365 abierta." >}}
 
 ## 4. Chatea con el agente M365 Copilot
 
@@ -79,11 +87,9 @@ Si prefieres elegir M365 Copilot como modelo (por ejemplo en modo Agente), prime
 
 {{< shot src="editor-commit.png" alt="Vista de Control de código fuente de VS Code con un mensaje de commit escrito por M365 Copilot en el cuadro de commit" caption="El mensaje de commit aparece en el cuadro. Tú lo lees y haces el commit." >}}
 
-## 6. Sin extensión de navegador: dos alternativas
+## 6. Pega el token a mano
 
-**Userscript.** Instala [Tampermonkey](https://www.tampermonkey.net/) (o Violentmonkey) y luego [instala el userscript](https://raw.githubusercontent.com/cristiancastineiras/M365CopilotVSCode/main/extensiones/vscode/m365copilot-token.user.js); después se actualiza solo. Abre Microsoft 365 Copilot y envía un mensaje. La primera vez, Tampermonkey pide permitir que el script se conecte a `localhost`: permítelo, es VS Code.
-
-**Pegar el token a mano.** Útil en un navegador gestionado donde no puedes instalar nada:
+Para un navegador gestionado donde no puedes instalar nada:
 
 1. Abre Microsoft 365 Copilot, pulsa `F12` y ve a la pestaña **Red** (Network).
 2. Escribe `chathub` en el filtro y envía un mensaje.
@@ -102,9 +108,9 @@ La búsqueda web necesita la sesión capturada por la extensión de navegador o 
 
 ## 7. Cuando caduca el token
 
-El token dura aproximadamente una hora. Con la extensión de navegador y una pestaña de Microsoft 365 abierta en algún sitio, se renueva solo. Si no, el elemento de la barra de estado muestra un aviso y una notificación ofrece **Pegar token** o **Abrir M365 Copilot**: abre Microsoft 365 Copilot y vuelve a enviar un mensaje.
+El token dura aproximadamente una hora. Con la extensión de navegador o el userscript, y una pestaña de Microsoft 365 abierta en algún sitio, se renueva solo. Si no, el elemento de la barra de estado muestra un aviso y una notificación ofrece **Pegar token** o **Abrir M365 Copilot**: abre Microsoft 365 Copilot y vuelve a enviar un mensaje.
 
-Para cambiar de cuenta, o si la renovación falla, usa **Cerrar sesión y volver a entrar** en el menú M365 de la barra de estado. También borra la sesión de Microsoft del navegador, que es lo único que hace que Microsoft vuelva a pedirte las credenciales. Necesita la extensión de navegador.
+Para cambiar de cuenta, o si la renovación falla, usa **Cerrar sesión y volver a entrar** en el menú M365 de la barra de estado. También borra la sesión de Microsoft del navegador, que es lo único que hace que Microsoft vuelva a pedirte las credenciales. Necesita la extensión de navegador: el userscript no puede borrar cookies.
 
 ## 8. Idioma
 
@@ -112,8 +118,11 @@ La extensión sigue el idioma de VS Code, inglés o español, y las instruccione
 
 ## Problemas habituales
 
+- **No aparece el panel del userscript:** Tampermonkey no tiene permiso para ejecutar scripts. Activa **Permitir secuencias de comandos del usuario**, como en el paso 2, y recarga la página.
 - **Error 401:** pegaste un bearer de otra petición. Copia la URL de `chathub`, como en el paso 6.
 - **No aparece M365 Copilot en el selector de modelos:** pulsa el engranaje → **Otros modelos**. Siempre puedes elegir el agente **M365 Copilot**.
-- **Error de licencia:** la cuenta no tiene licencia de Copilot. Es cosa de la cuenta, no del modelo: pregunta a tu administrador de Microsoft 365.
+- **Error de licencia:** la cuenta no tiene Copilot. Es cosa de la cuenta, no del modelo: pregunta a tu administrador de Microsoft 365.
 - **Los modelos Claude no responden:** tu administrador debe habilitar los modelos de Anthropic.
+- **`400 Bad Request` con el harness Copilot, mientras Local funciona:** pasa en redes cuyo proxy sale de un script de configuración automática (PAC). Es un [fallo de VS Code](https://github.com/microsoft/vscode/issues/351405): desde la versión 1.146, la conexión con tu propio equipo también pasa por ese proxy. Crea la variable de entorno `NO_PROXY` con el valor `localhost,127.0.0.1,::1`, cierra todas las ventanas de VS Code y vuelve a abrirlo. Si sigue fallando, cierra la sesión de tu sistema y vuelve a entrar.
+- **El harness Copilot no muestra los modelos de M365 Copilot por SSH, WSL o contenedores:** VS Code todavía no le ofrece [los modelos que vienen de extensiones](https://github.com/microsoft/vscode/issues/348630) en ventanas remotas. Usa ahí el harness Local.
 - **Sigue sin funcionar:** [abre una incidencia](https://github.com/cristiancastineiras/M365CopilotVSCode/issues) en GitHub.

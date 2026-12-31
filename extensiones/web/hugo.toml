@@ -26,10 +26,8 @@ disableKinds = ["RSS", "taxonomy", "term"]
 [params]
   repo = "cristiancastineiras/M365CopilotVSCode"
   marketplaceId = "m365-copilot-vscode.m365-copilot-vscode"
-  chromeStore = "https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd"
   firefoxStore = "https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/"
-  # Para las cifras de usuarios de cada tienda (ver stats.html).
-  chromeStoreId = "cdeegiifkgahagfcjhedkdcfbpipffdd"
+  # Para la cifra de usuarios de Firefox Add-ons (ver stats.html).
   firefoxSlug = "microsoft-365-copilot-vs-code"
   defaultLang = "en"
   # Analítica sin cookies (https://<nombre>.goatcounter.com). Vacío = sin analítica.

@@ -38,7 +38,7 @@
 ## {{ i18n "llms_install" }}
 
 - [VS Code Marketplace]({{ $market }})
-- [Chrome Web Store]({{ site.Params.chromeStore }})
+- [Tampermonkey userscript (Chrome and Edge)](https://raw.githubusercontent.com/{{ site.Params.repo }}/main/extensiones/vscode/m365copilot-token.user.js)
 - [Firefox Add-ons]({{ site.Params.firefoxStore }})
 - [GitHub releases]({{ $repo }}/releases/latest)
 - [Source code]({{ $repo }})

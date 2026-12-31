@@ -121,14 +121,14 @@ if (repo && starEls.length) {
 }
 
 // Cifras de descargas: instalaciones y descargas de la Marketplace, descargas de las releases de GitHub y
-// usuarios de las tiendas de Chrome y Firefox. Son datos en directo y se guardan una hora; si las API no
-// responden se usa la última copia. Sin Marketplace o GitHub la sección se oculta: un total sin la fuente
-// principal sería mentira. Una tienda que no responde (y nunca respondió) se queda fuera, con su cifra, del
-// total: lo que se suma es siempre lo que se ve.
+// usuarios de Firefox Add-ons. Son datos en directo y se guardan una hora; si las API no responden se usa la
+// última copia. Sin Marketplace o GitHub la sección se oculta: un total sin la fuente principal sería mentira.
+// Si es Firefox Add-ons quien no responde (y nunca respondió), su cifra se queda también fuera del total: lo
+// que se suma es siempre lo que se ve.
 const stats = document.querySelector("[data-stats]");
 if (stats && repo) {
-  // v2: desde que hay cifras de las tiendas; una copia anterior no las tiene.
-  const CACHE_KEY = "m365-download-stats-v2";
+  // v3: Firefox Add-ons es la única tienda con cifra. Las copias anteriores guardan otra forma.
+  const CACHE_KEY = "m365-download-stats-v3";
   const CACHE_MS = 60 * 60 * 1000;
   // Con más no caben en escritorio etiquetas como v4.0.10. El total y la tabla cuentan todas las versiones.
   const MAX_COLUMNS = 10;
@@ -175,36 +175,14 @@ if (stats && repo) {
     return releases.sort((a, b) => a.date.localeCompare(b.date));
   };
 
-  // Las dos tiendas solo publican usuarios activos, no instalaciones acumuladas. Firefox los da en su API
-  // pública; la Chrome Web Store no tiene API ni deja leer su página desde otra web, así que llegan por
-  // shields.io, que los saca de ella y abrevia a partir de mil ("1.2k"): entonces la cifra es aproximada.
-  /** `910`, `"910"`, `"1.2k"`, `"3M"` → `{ value, approx }`; cualquier otra cosa es un fallo. */
-  const countOf = (raw) => {
-    const match = /^\s*([\d.,]+)\s*([kKmM]?)\s*$/.exec(String(raw ?? ""));
-    if (!match) throw new Error(`not a count: ${raw}`);
-    const suffix = match[2].toLowerCase();
-    const base = Number(match[1].replace(/,/g, ""));
-    if (!Number.isFinite(base)) throw new Error(`not a count: ${raw}`);
-    const scale = suffix === "k" ? 1e3 : suffix === "m" ? 1e6 : 1;
-    return { value: Math.round(base * scale), approx: scale > 1 };
-  };
-
+  // Firefox Add-ons solo publica usuarios activos, no instalaciones acumuladas.
   const fetchFirefox = () =>
     fetch(`https://addons.mozilla.org/api/v5/addons/addon/${stats.dataset.firefox}/`)
       .then(json)
-      .then((addon) => countOf(addon.average_daily_users));
-
-  const fetchChrome = () =>
-    fetch(`https://img.shields.io/chrome-web-store/users/${stats.dataset.chrome}.json`)
-      .then(json)
-      .then((badge) => countOf(badge.value ?? badge.message));
-
-  /** Cada tienda por su lado: si una falla vale su última cifra conocida, y si no hay ninguna, `null`. */
-  const fetchStores = async (previous) => {
-    const [chrome, firefox] = await Promise.allSettled([fetchChrome(), fetchFirefox()]);
-    const pick = (result, key) => (result.status === "fulfilled" ? result.value : previous?.[key] ?? null);
-    return { chrome: pick(chrome, "chrome"), firefox: pick(firefox, "firefox") };
-  };
+      .then((addon) => {
+        if (!Number.isFinite(addon.average_daily_users)) throw new Error("Firefox Add-ons: no user count");
+        return addon.average_daily_users;
+      });
 
   /** La parte de arriba del eje: el primer número redondo que no se queda corto. */
   const niceMax = (max) => {
@@ -315,47 +293,32 @@ if (stats && repo) {
     if (e.key === "Escape") hideTip();
   });
 
-  // Una cifra aproximada lleva «≈» delante, también mientras sube.
   const countUp = (items) => {
-    const show = (node, value, approx) => (node.textContent = `${approx ? "≈ " : ""}${number.format(value)}`);
-    const finish = () => items.forEach(([node, value, approx]) => show(node, value, approx));
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return finish();
+    const show = (eased) => {
+      for (const [node, value] of items) node.textContent = number.format(Math.round(value * eased));
+    };
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return show(1);
     const started = performance.now();
     const step = (now) => {
       const t = Math.min(1, (now - started) / 1300);
-      const eased = 1 - (1 - t) ** 3;
-      items.forEach(([node, value, approx]) => show(node, Math.round(value * eased), approx));
+      show(1 - (1 - t) ** 3);
       if (t < 1) requestAnimationFrame(step);
     };
     requestAnimationFrame(step);
   };
 
-  const render = ({ market, releases, stores }) => {
+  const render = ({ market, releases, firefox }) => {
     const github = releases.reduce((sum, r) => sum + r.count, 0);
-    const exact = (value) => ({ value, approx: false });
-    const counts = {
-      installs: exact(market.installs),
-      github: exact(github),
-      vsix: exact(market.vsix),
-      chrome: stores?.chrome ?? null,
-      firefox: stores?.firefox ?? null,
-    };
+    const counts = { installs: market.installs, github, vsix: market.vsix, firefox };
     const parts = [];
     for (const tile of stats.querySelectorAll("[data-part]")) {
-      const count = counts[tile.dataset.part];
-      // Una tienda sin cifra no se enseña ni se suma.
-      tile.hidden = !count;
-      if (!count) continue;
-      parts.push({
-        tile,
-        series: tile.dataset.series,
-        label: tile.querySelector("[data-label]").textContent,
-        value: count.value,
-        approx: count.approx,
-      });
+      const value = counts[tile.dataset.part];
+      // Lo que no tiene cifra no se enseña ni se suma.
+      tile.hidden = value == null;
+      if (value == null) continue;
+      parts.push({ tile, series: tile.dataset.series, label: tile.querySelector("[data-label]").textContent, value });
     }
     const total = parts.reduce((sum, p) => sum + p.value, 0);
-    const totalApprox = parts.some((p) => p.approx);
     renderSplit(parts, total);
     renderChart(releases);
 
@@ -378,8 +341,8 @@ if (stats && repo) {
     };
     reveal(stats.querySelector(".stats-summary"), () =>
       countUp([
-        [stats.querySelector("[data-stats-total]"), total, totalApprox],
-        ...parts.map((p) => [p.tile.querySelector("[data-value]"), p.value, p.approx]),
+        [stats.querySelector("[data-stats-total]"), total],
+        ...parts.map((p) => [p.tile.querySelector("[data-value]"), p.value]),
       ]),
     );
     reveal(stats.querySelector(".stats-chart"));
@@ -393,9 +356,11 @@ if (stats && repo) {
   }
   if (cached && Date.now() - cached.at < CACHE_MS) render(cached);
   else {
-    Promise.all([fetchMarketplace(), fetchReleases(), fetchStores(cached?.stores)])
-      .then(([market, releases, stores]) => {
-        const data = { at: Date.now(), market, releases, stores };
+    // Si Firefox Add-ons falla vale su última cifra conocida, y si no hay ninguna, `null`.
+    const firefoxUsers = fetchFirefox().catch(() => cached?.firefox ?? null);
+    Promise.all([fetchMarketplace(), fetchReleases(), firefoxUsers])
+      .then(([market, releases, firefox]) => {
+        const data = { at: Date.now(), market, releases, firefox };
         try {
           localStorage.setItem(CACHE_KEY, JSON.stringify(data));
         } catch {

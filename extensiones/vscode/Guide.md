@@ -4,12 +4,13 @@
 
 There are two ways to get your Microsoft 365 Copilot token into VS Code:
 
-- **Option A — browser extension (recommended).** It captures the token, renews
-  it before it expires and sends it to VS Code without any copy and paste.
-- **Option B — Tampermonkey userscript.** It does the same capture as the
-  browser extension (they share the code) and also sends the token to VS Code by
-  itself; it also shows a small panel with the connection state and buttons to
-  copy the token by hand.
+- **Option A — browser extension (recommended on Firefox).** It captures the
+  token, renews it before it expires and sends it to VS Code without any copy
+  and paste.
+- **Option B — Tampermonkey userscript (recommended on Chrome and Edge).** It
+  does the same capture as the browser extension (they share the code), sends
+  the token to VS Code by itself and shows the connection state in a small
+  panel.
 
 > VS Code also has the M365 Copilot **Get started** walkthrough (_Help →
 > Welcome_, or from the menu behind the **M365** status bar item) with these
@@ -20,14 +21,14 @@ There are two ways to get your Microsoft 365 Copilot token into VS Code:
 
 ## 1. Option A: browser extension
 
-1. Install the extension from the
-   [Chrome Web Store](https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd)
-   (Chrome and Edge) or from
+1. On Firefox, install the extension from
    [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/).
-   Without a store, the
-   [repository releases](https://github.com/cristiancastineiras/M365CopilotVSCode/releases)
-   have the `.zip` files — how to load them is in the
-   [browser extension README](https://github.com/cristiancastineiras/M365CopilotVSCode/blob/main/extensiones/browser/README.md#install).
+   It is no longer in the Chrome Web Store: on Chrome and Edge use option B, or
+   load the `.zip` of the
+   [releases](https://github.com/cristiancastineiras/M365CopilotVSCode/releases)
+   by hand, as the
+   [browser extension README](https://github.com/cristiancastineiras/M365CopilotVSCode/blob/main/extensiones/browser/README.md#install)
+   explains.
 2. Go to [Microsoft 365 Copilot](https://m365.cloud.microsoft/chat/) and send
    any message.
 3. Open the extension's popup: when everything is green, the token is already
@@ -45,6 +46,12 @@ tested on Chrome and Edge.
 - [Google Chrome](https://chromewebstore.google.com/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo)
 - [Mozilla Firefox](https://addons.mozilla.org/en-US/firefox/addon/tampermonkey/)
 - [Microsoft Edge](https://microsoftedge.microsoft.com/addons/detail/tampermonkey/iikmkjmpaadaobahmlepeloendndfphd)
+
+On Chrome, Edge and other Chromium browsers, **let Tampermonkey run scripts**:
+right-click its icon, choose **Manage extension** and turn on **Allow User
+Scripts**. If your browser does not have that switch, turn on **Developer mode**
+in `chrome://extensions` (or `edge://extensions`). Without this, the script
+installs but never runs.
 
 Then add the userscript. The simplest way is to open
 [this link](https://raw.githubusercontent.com/cristiancastineiras/M365CopilotVSCode/main/extensiones/vscode/m365copilot-token.user.js) with Tampermonkey installed: it offers **Install**, and from
@@ -80,7 +87,8 @@ language.
 With the script installed and enabled, go to [Microsoft 365 Copilot](https://m365.cloud.microsoft/chat/).
 
 The userscript's panel appears in the bottom-right corner. Send a "hello" in
-the chat so it captures the token.
+the chat so it captures the token. If the panel does not appear, Tampermonkey is
+not allowed to run scripts: check the permission in [step 2](#2-option-b-install-tampermonkey-and-the-userscript).
 
 **The first time, Tampermonkey asks you to let the script connect to
 `localhost`.** Click **Always allow**: that is the VS Code extension's local
@@ -113,7 +121,8 @@ Once installed, the **M365** item appears in the status bar (bottom right). Its
 icon tells you the token state (🔑 none yet, ⚠ expired) and clicking it opens
 the menu with every action.
 
-If you use the userscript, paste the token: open the command palette with
+The browser extension and the userscript send the token by themselves. If it did
+not arrive, paste it: copy it with **Copy token**, open the command palette with
 `Ctrl + Shift + P`, search for `M365` and run **M365 Copilot: Paste profile or
 token** (or choose _Paste profile or token_ in the status bar menu).
 
@@ -196,6 +205,21 @@ By default the extension follows VS Code's language (English or Spanish). To
 change it: status bar menu → **Language**, or the `m365copilot.language`
 setting. It also changes the language of the instructions sent to the model, so
 it answers in that language.
+
+## 8. If the Copilot harness does not answer
+
+- **`400 Bad Request`, while the Local harness works.** This happens on networks
+  whose proxy comes from an automatic configuration script (PAC). It is a
+  [VS Code bug](https://github.com/microsoft/vscode/issues/351405): since version
+  1.146, the connection to your own machine also goes through that proxy. Create
+  the environment variable `NO_PROXY` with the value `localhost,127.0.0.1,::1`,
+  close every VS Code window and open it again. If it still fails, sign out of
+  your system session and sign in again. The `http.noProxy` setting has no effect
+  on this.
+- **The M365 Copilot models are missing over SSH, WSL or containers.** VS Code
+  does not offer the Copilot harness
+  [models that come from extensions](https://github.com/microsoft/vscode/issues/348630)
+  in remote windows yet. Use the Local harness there.
 
 ---
 

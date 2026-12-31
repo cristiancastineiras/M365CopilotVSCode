@@ -6,7 +6,7 @@
 [![Rating](https://flat.badgen.net/vs-marketplace/rating/m365-copilot-vscode.m365-copilot-vscode?label=rating&color=0f6cbd)](https://marketplace.visualstudio.com/items?itemName=m365-copilot-vscode.m365-copilot-vscode&ssr=false#review-details)
 
 [![Latest release](https://img.shields.io/github/v/release/cristiancastineiras/M365CopilotVSCode?label=release&logo=github&color=24292f)](https://github.com/cristiancastineiras/M365CopilotVSCode/releases/latest)
-[![Build](https://img.shields.io/github/actions/workflow/status/cristiancastineiras/M365CopilotVSCode/release.yml?label=build&logo=githubactions&logoColor=white)](https://github.com/cristiancastineiras/M365CopilotVSCode/actions/workflows/release.yml)
+[![Build](https://img.shields.io/github/actions/workflow/status/cristiancastineiras/M365CopilotVSCode/ci.yml?branch=main&label=build&logo=githubactions&logoColor=white)](https://github.com/cristiancastineiras/M365CopilotVSCode/actions/workflows/ci.yml)
 [![GitHub downloads](https://img.shields.io/github/downloads/cristiancastineiras/M365CopilotVSCode/total?label=GitHub%20downloads&logo=github&color=24292f)](https://github.com/cristiancastineiras/M365CopilotVSCode/releases)
 [![Stars](https://img.shields.io/github/stars/cristiancastineiras/M365CopilotVSCode?label=stars&logo=github&color=e3b341&style=flat)](https://github.com/cristiancastineiras/M365CopilotVSCode/stargazers)
 [![Issues](https://img.shields.io/github/issues/cristiancastineiras/M365CopilotVSCode?label=issues&logo=github)](https://github.com/cristiancastineiras/M365CopilotVSCode/issues)
@@ -28,11 +28,16 @@ account with Copilot Chat (it comes with Microsoft 365), an account with a
 Microsoft 365 Copilot licence (which adds more models) or a Microsoft 365
 Personal or Family subscription.
 
-| Piece                               | Where                                                                                                                                                                                                                                                                                                                                                                                        | What it does                                                                                                                                                  |
-| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Browser extension** (recommended) | [Chrome Web Store](https://chromewebstore.google.com/detail/cdeegiifkgahagfcjhedkdcfbpipffdd) · [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/) · [`extensiones/browser`](https://github.com/cristiancastineiras/M365CopilotVSCode/tree/main/extensiones/browser) · [releases](https://github.com/cristiancastineiras/M365CopilotVSCode/releases) | Captures the token on the M365 Copilot website, renews it before it expires and sends it to VS Code automatically.                                            |
-| **Userscript** (alternative)        | [`m365copilot-token.user.js`](m365copilot-token.user.js)                                                                                                                                                                                                                                                                                                                                     | The same capture as the browser extension, for Tampermonkey/Violentmonkey: it sends the token to VS Code by itself and shows the connection in a small panel. |
-| **VS Code extension**               | this folder                                                                                                                                                                                                                                                                                                                                                                                  | Registers the models, the M365 Copilot agent and its skills, the editor/SCM actions and the agent tools, and talks to Microsoft 365 Copilot with your token.  |
+| Piece                                           | Where                                                                                                                                                                                                                                                                                                                     | What it does                                                                                                                                                  |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Browser extension** (recommended on Firefox)  | [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/microsoft-365-copilot-vs-code/) · [`extensiones/browser`](https://github.com/cristiancastineiras/M365CopilotVSCode/tree/main/extensiones/browser) · [releases](https://github.com/cristiancastineiras/M365CopilotVSCode/releases) (`.zip` for Chrome and Edge) | Captures the token on the M365 Copilot website, renews it before it expires and sends it to VS Code automatically.                                            |
+| **Userscript** (recommended on Chrome and Edge) | [`m365copilot-token.user.js`](m365copilot-token.user.js)                                                                                                                                                                                                                                                                  | The same capture as the browser extension, for Tampermonkey/Violentmonkey: it sends the token to VS Code by itself and shows the connection in a small panel. |
+| **VS Code extension**                           | this folder                                                                                                                                                                                                                                                                                                               | Registers the models, the M365 Copilot agent and its skills, the editor/SCM actions and the agent tools, and talks to Microsoft 365 Copilot with your token.  |
+
+The browser extension is no longer in the Chrome Web Store. A copy installed
+from there no longer gets updates: remove it. On Chrome and Edge, use the
+userscript or load the release `.zip` by hand; how to do it is in the
+[browser extension README](https://github.com/cristiancastineiras/M365CopilotVSCode/blob/main/extensiones/browser/README.md#install).
 
 ## Quick start
 
@@ -41,8 +46,10 @@ Personal or Family subscription.
      <https://m365.cloud.microsoft/chat/> once and send any message. The popup
      turns green and the token reaches VS Code by itself — and keeps being
      renewed while some M365 tab is open.
-   - _With the userscript:_ install [Tampermonkey](https://www.tampermonkey.net/),
-     open [the userscript](https://raw.githubusercontent.com/cristiancastineiras/M365CopilotVSCode/main/extensiones/vscode/m365copilot-token.user.js) to install it (it then updates itself), open
+   - _With the userscript:_ install [Tampermonkey](https://www.tampermonkey.net/)
+     and, on Chrome and Edge, let it run scripts (right-click its icon → _Manage
+     extension_ → _Allow User Scripts_). Open
+     [the userscript](https://raw.githubusercontent.com/cristiancastineiras/M365CopilotVSCode/main/extensiones/vscode/m365copilot-token.user.js) to install it (it then updates itself), open
      M365 Copilot and send a message. The first time, Tampermonkey asks to let
      it connect to `localhost` — allow it: that is VS Code. The panel lights up
      when VS Code has the token. Without that permission, **Copy token** in the
@@ -741,9 +748,9 @@ extension for VS Code:
 
 ## Notes and limits
 
-- **The token expires** (~60–75 min). With the browser extension and an M365 tab
-  open somewhere, renewal is automatic; otherwise capture and paste it again
-  when the status bar or the notification tells you.
+- **The token expires** (~60–75 min). With the browser extension or the
+  userscript, and an M365 tab open somewhere, renewal is automatic; otherwise
+  capture and paste it again when the status bar or the notification tells you.
 - **Controlled tools.** A tool name the host did not offer for the turn is never
   run. This extension's own tools only accept relative paths inside a trusted
   workspace, and edits always require review; native and MCP tools are
@@ -761,6 +768,11 @@ extension for VS Code:
   `EACCES` — the local server falls back to `41827` and then `31827`. The log
   says which port it is using, and the browser extension and the userscript
   find it by themselves (they ask `/health` on the three ports).
+- **`400 Bad Request` with the Copilot harness, while Local works**, happens on
+  networks whose proxy comes from an automatic configuration script (PAC). It is
+  a [VS Code bug](https://github.com/microsoft/vscode/issues/351405), and a
+  `NO_PROXY` environment variable works around it: the steps are in the
+  [guide](Guide.md#8-if-the-copilot-harness-does-not-answer).
 - The **native** commit-message tool depends on VS Code's built-in Git extension
   and on some chat model being available to `git.generateCommitMessage`; if
   none is, the tool returns the diff for the model to write the message itself.

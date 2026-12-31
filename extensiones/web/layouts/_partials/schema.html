@@ -1,5 +1,5 @@
 {{- /* Datos estructurados (JSON-LD): portada = app + extensión de navegador + web + FAQ; resto = migas de pan (+
-       artículo en la guía). `sameAs` enlaza las fichas de las tiendas y el repositorio: así los buscadores y los
+       artículo en la guía). `sameAs` enlaza la ficha de Firefox Add-ons y el repositorio: así los buscadores y los
        asistentes de IA saben que son el mismo proyecto. */ -}}
 {{- $repoURL := printf "https://github.com/%s" site.Params.repo }}
 {{- $market := printf "https://marketplace.visualstudio.com/items?itemName=%s" site.Params.marketplaceId }}
@@ -41,8 +41,8 @@
     "operatingSystem" "Chrome, Microsoft Edge, Firefox"
     "isAccessibleForFree" true
     "offers" $free
-    "installUrl" site.Params.chromeStore
-    "sameAs" (slice site.Params.chromeStore site.Params.firefoxStore)
+    "installUrl" site.Params.firefoxStore
+    "sameAs" (slice site.Params.firefoxStore)
     "isPartOf" (dict "@id" (printf "%s#app" .Permalink))
     "author" $author) }}
   {{- $graph = $graph | append (dict
