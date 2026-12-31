@@ -33,7 +33,7 @@
 
 (function() {
 
-//#region ../../packages/core/dist/constants.js
+// ../../packages/core/dist/constants.js
 /**
 	* Contrato de red entre la extensión de navegador, los userscripts de
 	* Tampermonkey y el servidor local de la extensión de VS Code.
@@ -98,8 +98,7 @@
 	/** Clave de localStorage donde el interceptor del navegador acumula la captura. */
 	const CAPTURE_STORE_KEY = "m365copilot.capture.v1";
 
-//#endregion
-//#region ../../packages/core/dist/jwt.js
+// ../../packages/core/dist/jwt.js
 /**
 	* Decodifica el payload de un JWT sin validar la firma. Isomorfo: `atob` y
 	* `TextDecoder` existen tanto en el navegador como en Node 18+, así que sirve
@@ -139,8 +138,7 @@
 		};
 	}
 
-//#endregion
-//#region ../../packages/core/dist/token.js
+// ../../packages/core/dist/token.js
 /** El tenant de las cuentas personales de Microsoft y el que usa para ellas el hub del chat. */
 	const PERSONAL_TENANTS = /* @__PURE__ */ new Set(["9188040d-6c67-4c5b-b112-36a304b66dad", "84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa"]);
 	/**
@@ -161,8 +159,7 @@
 		return aud.includes("substrate.office.com") || aud.includes("substrate.svc.cloud.microsoft") || /sydney|m365chat/i.test(scp);
 	}
 
-//#endregion
-//#region ../../packages/core/dist/capture.js
+// ../../packages/core/dist/capture.js
 /** The BizChat audience — the one Copilot chat uses, as opposed to the generic Substrate one. */
 	function hasSydneyAudience(aud) {
 		return typeof aud === "string" && /substrate\.office\.com\/sydney/i.test(aud);
@@ -418,8 +415,7 @@
 		};
 	}
 
-//#endregion
-//#region \0@oxc-project+runtime@0.154.0/helpers/esm/typeof.js
+// \0@oxc-project+runtime@0.164.0/helpers/esm/typeof.js
 	function _typeof(o) {
 		"@babel/helpers - typeof";
 		return _typeof = "function" == typeof Symbol && "symbol" == typeof Symbol.iterator ? function(o) {
@@ -429,28 +425,25 @@
 		}, _typeof(o);
 	}
 
-//#endregion
-//#region \0@oxc-project+runtime@0.154.0/helpers/esm/toPrimitive.js
-	function toPrimitive(t, r) {
+// \0@oxc-project+runtime@0.164.0/helpers/esm/toPrimitive.js
+	function toPrimitive(t, e) {
 		if ("object" != _typeof(t) || !t) return t;
-		var e = t[Symbol.toPrimitive];
-		if (void 0 !== e) {
-			var i = e.call(t, r || "default");
+		var r;
+		if ("undefined" != typeof Symbol && void 0 !== (r = t[Symbol.toPrimitive])) {
+			var i = r.call(t, e || "default");
 			if ("object" != _typeof(i)) return i;
 			throw new TypeError("@@toPrimitive must return a primitive value.");
 		}
-		return ("string" === r ? String : Number)(t);
+		return ("string" === e ? String : Number)(t);
 	}
 
-//#endregion
-//#region \0@oxc-project+runtime@0.154.0/helpers/esm/toPropertyKey.js
+// \0@oxc-project+runtime@0.164.0/helpers/esm/toPropertyKey.js
 	function toPropertyKey(t) {
 		var i = toPrimitive(t, "string");
 		return "symbol" == _typeof(i) ? i : i + "";
 	}
 
-//#endregion
-//#region \0@oxc-project+runtime@0.154.0/helpers/esm/defineProperty.js
+// \0@oxc-project+runtime@0.164.0/helpers/esm/defineProperty.js
 	function _defineProperty(e, r, t) {
 		return (r = toPropertyKey(r)) in e ? Object.defineProperty(e, r, {
 			value: t,
@@ -460,8 +453,7 @@
 		}) : e[r] = t, e;
 	}
 
-//#endregion
-//#region ../../packages/core/dist/sync.js
+// ../../packages/core/dist/sync.js
 /**
 	* Lo que distingue al token guardado para saber si VS Code ya lo tiene: su
 	* `exp`, o la hora de captura si está cifrado y no lo dice.
@@ -559,8 +551,7 @@
 		});
 	}
 
-//#endregion
-//#region ../../packages/core/dist/connectionArt.js
+// ../../packages/core/dist/connectionArt.js
 /**
 	* Ilustración «M365 → VS Code» del popup de la extensión de navegador y del
 	* panel del userscript: el logo de M365 Copilot a la izquierda, el de VS Code
@@ -769,8 +760,7 @@
 		return text.replace(/[<>&"']/g, (char) => `&#${char.charCodeAt(0)};`);
 	}
 
-//#endregion
-//#region userscript/main.ts
+// userscript/main.ts
 /**
 	* M365 Copilot → VS Code, Tampermonkey/Violentmonkey userscript.
 	*
@@ -1448,5 +1438,4 @@ button:focus-visible { outline: 2px solid #242424; outline-offset: 1px; }
 		else mountUi();
 	}
 
-//#endregion
 })();

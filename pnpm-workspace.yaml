@@ -2,6 +2,27 @@ packages:
   - "extensiones/*"
   - "packages/*"
 
+# Cadena de suministro: lo que pnpm exige antes de dejar entrar una dependencia.
+#
+# Una versión publicada hace menos de un día espera: casi todas las maliciosas se
+# descubren y se retiran en las primeras horas. Si una corrección de seguridad no
+# puede esperar, se añade a `minimumReleaseAgeExclude`.
+minimumReleaseAge: 1440
+# Una versión publicada con menos garantías que las anteriores (sin la firma del CI de
+# su proyecto, por ejemplo) no entra: es la señal de que le han robado la cuenta a su autor.
+trustPolicy: no-downgrade
+# Las dependencias indirectas sólo vienen del registro, nunca de git ni de un tarball.
+blockExoticSubdeps: true
+# Ningún paquete ejecuta scripts al instalarse. Si uno nuevo lo pide, la instalación
+# falla hasta que alguien lo mire y lo ponga en una de las dos listas de pnpm.
+strictDepBuilds: true
+ignoredBuiltDependencies:
+  - "@vscode/vsce-sign" # firma .vsix; aquí los firma la Marketplace
+
+# Versiones corregidas que el paquete que las usa todavía no pide. Se quitan cuando
+# `pnpm audit` salga limpio sin ellas.
 overrides:
-  # GHSA-g3hv-75wg-m249: sólo está corregido en la 11 y @vscode/vsce 4.1.0 pide ^10.2.6.
-  minimatch: ^11.0.4
+  # GHSA-g3hv-75wg-m249 y otras: @vscode/vsce 4.1.1 pide ^10.2.6 y sólo la 11 está corregida.
+  "@vscode/vsce>minimatch": ^11.0.25
+  # GHSA-qx47-vpjg-465w y otras: htmlparser2 (de WXT, sólo al compilar) pide ^3.2.1.
+  "htmlparser2>domutils": ^4.1.0

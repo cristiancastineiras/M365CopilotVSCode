@@ -24,24 +24,27 @@ Se creará un archivo markdown en `.changeset/` con un nombre aleatorio.
 Cuando estés listo para crear una nueva versión:
 
 ```bash
-pnpm version
+pnpm version-packages
 ```
 
 Esto:
 
-- Actualiza la versión en `package.json`
-- Actualiza o crea `CHANGELOG.md`
+- Actualiza la versión en cada `package.json`
+- Actualiza o crea cada `CHANGELOG.md`
 - Elimina los archivos de changeset consumidos
+- Regenera el userscript, que lleva la versión dentro
 
 ### 3. Publicar
 
-Cuando quieras publicar la extensión:
+Confirma los cambios en `main` y, con el CI en verde, sube el tag:
 
 ```bash
-pnpm release
+git commit -am "chore: release vX.Y.Z" && git push origin main
+git tag vX.Y.Z && git push origin vX.Y.Z
 ```
 
-Esto construye y publica el paquete.
+El tag lanza `.github/workflows/release.yml`, que compila y publica la versión en
+GitHub, en el VS Code Marketplace y en Firefox Add-ons.
 
 ## Tipos de cambios
 
