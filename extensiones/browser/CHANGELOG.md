@@ -1,5 +1,28 @@
 # m365-copilot-vscode-extension
 
+## 4.2.0
+
+### Minor Changes
+
+- The popup has a button to pause the extension (#54). While it is paused it does not capture the token, renew it or send it to VS Code. Press it again to resume.
+
+### Patch Changes
+
+- The token now reaches VS Code when port 51827 cannot be opened (#57).
+
+  On Windows, Hyper-V, WSL2 and Docker reserve random port ranges on every boot. When 51827 landed in one, the local server failed with `listen EACCES: permission denied 127.0.0.1:51827` and the browser extension kept saying "VS Code is not answering", with nothing to configure.
+
+  - The local server (VS Code and the TUI) now tries `51827`, then `41827`, then `31827`, and the log says which port it is using and why the others were skipped.
+  - The browser extension and the userscript ask `/health` on the three ports and send the token to the one that answers as M365 Copilot. A port taken by another program never receives the token.
+  - A second window or a TUI still leaves the receiver to whoever already has it, instead of opening another port.
+
+  Update the browser extension (or the userscript) together with the VS Code extension: an older one only looks at 51827.
+
+- With Copilot Studio open in the same browser, its token no longer replaces the one that Copilot's chat needs (#61).
+
+- Updated dependencies
+  - @m365copilot/core@4.2.0
+
 ## 4.1.0
 
 ### Minor Changes
