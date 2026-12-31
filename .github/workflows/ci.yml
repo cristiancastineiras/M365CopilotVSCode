@@ -1,8 +1,9 @@
 name: CI
 
-# Valida cada PR y cada push a main: comprobación de tipos, lint, pruebas y
-# compilación de los tres paquetes, y — sólo en PRs — que los cambios en las
-# dependencias no traigan vulnerabilidades conocidas.
+# Valida cada PR y cada push a main: que no haya código oculto ni que se ejecute
+# solo, comprobación de tipos, lint, pruebas y compilación de los tres paquetes, y
+# — sólo en PRs — que los cambios en las dependencias no traigan vulnerabilidades
+# conocidas.
 #
 # Es lo que decide si una PR de Dependabot (ver .github/dependabot.yml) se puede
 # aceptar sin miedo: si está en verde, el repositorio sigue pasando todo con la
@@ -32,7 +33,14 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Lo primero, antes de que `pnpm install` pueda ejecutar algo de la PR. Si
+      # la PR toca este script o los workflows, eso hay que leerlo a mano.
+      - name: Buscar código oculto o que se ejecute solo
+        run: node scripts/check-supply-chain.mjs
 
       # Antes de setup-node: su caché de pnpm necesita que pnpm ya exista, y la
       # versión exacta sale del campo `packageManager` del package.json raíz.
@@ -40,7 +48,7 @@ jobs:
         run: corepack enable
 
       - name: Configurar Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -71,12 +79,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Sin comentario en la PR: el token de las PRs de Dependabot es de sólo
       # lectura y no podría escribirlo. El resultado queda en el resumen del job.
       - name: Revisar dependencias
-        uses: actions/dependency-review-action@v5
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
           comment-summary-in-pr: never

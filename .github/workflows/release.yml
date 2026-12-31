@@ -1,25 +1,27 @@
 name: Release
 
-# Se dispara al hacer `git push` de un tag `vX.Y.Z` (p. ej. `v1.0.0`). Compila
-# y empaqueta las dos extensiones (VS Code + navegador) y el paquete
-# compartido, y publica UNA release de GitHub con el changelog de cada uno y
-# estos artefactos:
-#   releases/vscode/m365-copilot-vscode-X.Y.Z.vsix
-#   releases/chrome/m365-copilot-vscode-extension-chrome.zip
-#   releases/edge/m365-copilot-vscode-extension-edge.zip
-#   releases/firefox/m365-copilot-vscode-extension-firefox.zip
-#   releases/tampermonkey/m365copilot-token.user.js
-# La carpeta releases/ sólo existe aquí, en el runner: está en .gitignore y
-# no se versiona; la release de GitHub es el único sitio donde se publican.
-# Después publica el .vsix en el VS Code Marketplace y sube la extensión de
-# navegador a Chrome Web Store y a Firefox Add-ons (AMO), cada una aunque otra
-# falle y las dos últimas sólo si tienen sus secrets (ver más abajo).
+# Se dispara al hacer `git push` de un tag `vX.Y.Z` (p. ej. `v1.0.0`). Compila y
+# empaqueta las dos extensiones (VS Code + navegador) y el userscript, y publica
+# UNA release de GitHub con el changelog de cada uno y estos artefactos:
+#   m365-copilot-vscode-X.Y.Z.vsix
+#   m365-copilot-vscode-extension-chrome.zip, -edge.zip y -firefox.zip
+#   m365copilot-token.user.js
+# Después publica ese mismo .vsix en el VS Code Marketplace y manda la extensión
+# de navegador a revisión a Firefox Add-ons. Chrome y Edge no tienen tienda: van
+# con el userscript o con el .zip de la release.
+#
+# Cada cosa en su job, por dos motivos:
+#   - El que instala dependencias y compila no puede publicar nada, y los que
+#     publican reciben los archivos ya hechos: una dependencia maliciosa no
+#     llega a ver ni el permiso de la Marketplace ni las claves de Firefox.
+#   - Si una tienda falla, la otra sigue, y «Re-run failed jobs» repite sólo la
+#     que falló, con los mismos archivos.
 #
 # Flujo para sacar una versión nueva:
 #   1. pnpm changeset            # describe el cambio (interactivo)
-#   2. pnpm version-packages     # sube versión + CHANGELOG.md de los 3 paquetes
-#   3. git add -A && git commit -m "chore: release vX.Y.Z"
-#   4. git tag vX.Y.Z && git push --follow-tags
+#   2. pnpm version-packages     # sube versiones, CHANGELOG.md y el userscript
+#   3. git commit -am "chore: release vX.Y.Z" && git push origin main
+#   4. Con el CI en verde: git tag vX.Y.Z && git push origin vX.Y.Z
 # Los tres paquetes están en un grupo "fixed" de changesets: siempre suben de
 # versión juntos, así que un único tag sirve para los tres a la vez.
 on:
@@ -27,102 +29,224 @@ on:
     tags:
       - "v*.*.*"
 
-permissions:
-  contents: write
-  # Token OIDC de GitHub para publicar en el VS Code Marketplace sin secreto.
-  id-token: write
+# Dos ejecuciones del mismo tag no publican a la vez; ninguna se corta a medias.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Ningún permiso por defecto: cada job pide los suyos.
+permissions: {}
 
 jobs:
-  release:
+  build:
+    name: Compilar y empaquetar
     runs-on: ubuntu-latest
-    # VS Code Marketplace, sin secrets: Trusted Publishing. El publisher
-    # `m365-copilot-vscode` tiene en marketplace.visualstudio.com/manage una
-    # política que confía en este repositorio, este archivo y este entorno, y
-    # los tres tienen que coincidir con ella: si cambia alguno, hay que
-    # actualizarla. Sin PAT: los globales de Azure DevOps se retiran el 1-12-2026.
-    environment: marketplace
-    # Credenciales de las demás tiendas, como secrets del repositorio:
-    #   Firefox Add-ons: AMO_JWT_ISSUER / AMO_JWT_SECRET (addons.mozilla.org →
-    #     Developer Hub → Manage API Keys).
-    #   Chrome Web Store (API v2; la v1.1 se apagó el 15-10-2026):
-    #     CWS_PUBLISHER_ID (Developer Dashboard → Account) y la cuenta de
-    #     servicio de Google Cloud con acceso a ese publisher:
-    #     CWS_SERVICE_ACCOUNT_EMAIL / CWS_SERVICE_ACCOUNT_PRIVATE_KEY (el
-    #     `private_key` del JSON, con «\n» literales o con saltos reales).
-    # Sin los de una tienda, la release sale igual y esa tienda no se toca.
-    # Aquí sólo va si existen (`secrets` no se puede usar en el `if:` de un
-    # step); las claves en sí sólo las ve el step que publica, no los
-    # postinstall de `pnpm install`.
-    env:
-      HAS_AMO_KEYS: ${{ secrets.AMO_JWT_ISSUER != '' && secrets.AMO_JWT_SECRET != '' }}
-      HAS_CWS_KEYS: ${{ secrets.CWS_PUBLISHER_ID != '' && secrets.CWS_SERVICE_ACCOUNT_EMAIL != '' && secrets.CWS_SERVICE_ACCOUNT_PRIVATE_KEY != '' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Lo mismo que en el CI, por si el tag no sale de un commit que haya pasado por él.
+      - name: Buscar código oculto o que se ejecute solo
+        run: node scripts/check-supply-chain.mjs
+
+      # Un tag que no coincide publicaría la versión anterior con otro nombre.
+      - name: Comprobar que el tag es la versión de los paquetes
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for package in extensiones/vscode extensiones/browser packages/core; do
+            found="$(jq -r .version "$package/package.json")"
+            if [ "$found" != "$version" ]; then
+              echo "::error file=$package/package.json::El tag es $GITHUB_REF_NAME, pero $package está en la $found. ¿Falta «pnpm version-packages»?"
+              exit 1
+            fi
+          done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Habilitar Corepack (pnpm)
         run: corepack enable
 
+      # Sin caché: lo que se publica se compila siempre con dependencias recién bajadas.
       - name: Configurar Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          package-manager-cache: false
 
       - name: Instalar dependencias
         run: pnpm install --frozen-lockfile
+
+      # Una versión publicada en la Marketplace no se puede cambiar: antes, las pruebas.
+      - name: Pruebas
+        run: pnpm test
 
       - name: Compilar y empaquetar todo (core + VS Code + navegador + userscript)
         run: pnpm package
 
       - name: Generar notas de la versión
-        run: node scripts/release-notes.mjs "${{ github.ref_name }}" > release-notes.md
+        run: node scripts/release-notes.mjs "$GITHUB_REF_NAME" > release-notes.md
 
-      - name: Versión a publicar (tag sin la «v»)
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      # `ls` falla si falta alguno: mejor aquí que con la release a medias. Las
+      # fuentes de la extensión de navegador sólo son para Firefox Add-ons.
+      - name: Reunir los artefactos
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist/assets dist/firefox
+          cp release-notes.md dist/
+          cp "releases/vscode/m365-copilot-vscode-$VERSION.vsix" \
+            releases/chrome/m365-copilot-vscode-extension-chrome.zip \
+            releases/edge/m365-copilot-vscode-extension-edge.zip \
+            releases/firefox/m365-copilot-vscode-extension-firefox.zip \
+            releases/tampermonkey/m365copilot-token.user.js \
+            dist/assets/
+          cp "releases/firefox/m365-copilot-vscode-extension-$VERSION-sources.zip" dist/firefox/sources.zip
+          sha256sum dist/assets/* dist/firefox/*
 
-      - name: Publicar release en GitHub
-        id: gh-release
-        uses: softprops/action-gh-release@v3
+      - name: Guardar los artefactos
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          body_path: release-notes.md
-          fail_on_unmatched_files: true
-          files: |
-            releases/vscode/m365-copilot-vscode-${{ env.VERSION }}.vsix
-            releases/chrome/m365-copilot-vscode-extension-chrome.zip
-            releases/edge/m365-copilot-vscode-extension-edge.zip
-            releases/firefox/m365-copilot-vscode-extension-firefox.zip
-            releases/tampermonkey/m365copilot-token.user.js
+          name: release
+          path: dist
+          if-no-files-found: error
+          retention-days: 30
 
-      # Cada tienda corre si la release de GitHub salió, aunque otra tienda
-      # falle (`!cancelled()`): un fallo en una no deja a las demás sin versión.
-      # El mismo .vsix de la release. --skip-duplicate: relanzar el job no
-      # falla por una versión que ya está publicada.
+  github:
+    name: Release de GitHub
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # crear la release
+      id-token: write # firmar la procedencia de los artefactos…
+      attestations: write # …y guardarla en el repositorio
+    steps:
+      - name: Traer los artefactos
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
+      # Deja constancia pública de que estos archivos salen de este workflow y de
+      # este commit. Quien los descargue lo comprueba con
+      #   gh attestation verify <archivo> --repo cristiancastineiras/M365CopilotVSCode
+      - name: Firmar la procedencia
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/assets/*
+
+      # Con `gh`, que viene en el runner: ninguna action de terceros toca la release.
+      # Al repetir el job la release puede existir ya: entonces sólo se resuben los archivos.
+      - name: Publicar la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/assets/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/assets/* --verify-tag \
+              --title "$GITHUB_REF_NAME" --notes-file dist/release-notes.md
+          fi
+
+  marketplace:
+    name: VS Code Marketplace
+    needs: [build, github]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Sin claves: Trusted Publishing. El publisher `m365-copilot-vscode` tiene en
+    # marketplace.visualstudio.com/manage una política que confía en este
+    # repositorio, en este archivo y en este entorno. Si cambia el nombre de
+    # alguno de los tres, hay que actualizarla.
+    environment: marketplace
+    permissions:
+      contents: read
+      id-token: write # identificarse ante la Marketplace
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Habilitar Corepack (pnpm)
+        run: corepack enable
+
+      - name: Configurar Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      # `vsce` en la versión del lockfile, sin ejecutar scripts de instalación.
+      - name: Instalar vsce
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter m365-copilot-vscode
+
+      - name: Traer los artefactos
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
+      # El mismo .vsix de la release. --skip-duplicate: repetir el job no falla
+      # por una versión que ya está publicada.
       - name: Publicar en VS Code Marketplace
-        if: ${{ !cancelled() && steps.gh-release.outcome == 'success' }}
         working-directory: extensiones/vscode
-        run: pnpm exec vsce publish --oidc --skip-duplicate --packagePath "../../releases/vscode/m365-copilot-vscode-${VERSION}.vsix"
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: pnpm exec vsce publish --oidc --skip-duplicate --packagePath "../../dist/assets/m365-copilot-vscode-$VERSION.vsix"
 
-      # `wxt submit` (publish-browser-extension, viene con WXT) sube cada zip y
-      # lo manda a revisión; la tienda publica la versión cuando la aprueba.
-      # Una tienda sin zip se salta. AMO recibe también el zip de fuentes
-      # porque el código va minificado, y firma la versión él mismo: no hay
-      # .xpi propio (AMO no admite el mismo número de versión en dos canales).
-      # Edge no tiene tienda aquí: se instala desde la Chrome Web Store o con
-      # el .zip de la release.
-      - name: Publicar en Chrome Web Store y Firefox Add-ons
-        if: ${{ !cancelled() && steps.gh-release.outcome == 'success' && (env.HAS_CWS_KEYS == 'true' || env.HAS_AMO_KEYS == 'true') }}
+  firefox:
+    name: Firefox Add-ons
+    needs: [build, github]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Habilitar Corepack (pnpm)
+        run: corepack enable
+
+      - name: Configurar Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Instalar WXT
+        run: pnpm install --frozen-lockfile --ignore-scripts --filter m365-copilot-vscode-extension
+
+      - name: Traer los artefactos
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
+      # `wxt submit` (publish-browser-extension, viene con WXT) sube el zip y lo
+      # manda a revisión; la tienda publica la versión cuando la aprueba. Recibe
+      # también las fuentes, porque el código va minificado, y firma la versión
+      # ella misma: no hay .xpi propio (no admite el mismo número de versión en
+      # dos canales).
+      #
+      # Las claves son secrets del repositorio: AMO_JWT_ISSUER y AMO_JWT_SECRET
+      # (addons.mozilla.org → Developer Hub → Manage API Keys). Sin ellas la
+      # release sale igual y esta tienda no se toca. Sólo se piden en este job.
+      - name: Enviar a revisión
         working-directory: extensiones/browser
         env:
-          CHROME_ZIP: ${{ env.HAS_CWS_KEYS == 'true' && '../../releases/chrome/m365-copilot-vscode-extension-chrome.zip' || '' }}
-          CHROME_API_VERSION: v2
-          CHROME_EXTENSION_ID: cdeegiifkgahagfcjhedkdcfbpipffdd
-          CHROME_PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
-          CHROME_SERVICE_ACCOUNT_CLIENT_EMAIL: ${{ secrets.CWS_SERVICE_ACCOUNT_EMAIL }}
-          CHROME_SERVICE_ACCOUNT_PRIVATE_KEY: ${{ secrets.CWS_SERVICE_ACCOUNT_PRIVATE_KEY }}
-          FIREFOX_ZIP: ${{ env.HAS_AMO_KEYS == 'true' && '../../releases/firefox/m365-copilot-vscode-extension-firefox.zip' || '' }}
-          FIREFOX_SOURCES_ZIP: ../../releases/firefox/m365-copilot-vscode-extension-${{ env.VERSION }}-sources.zip
+          FIREFOX_ZIP: ../../dist/assets/m365-copilot-vscode-extension-firefox.zip
+          FIREFOX_SOURCES_ZIP: ../../dist/firefox/sources.zip
           # ID numérico de AMO del complemento (FIREFOX_ADDON_ID en
           # wxt.config.base.ts). No el GUID: wxt submit le quita las llaves y
           # AMO sólo encuentra un GUID de tipo UUID con ellas (404).
@@ -130,8 +254,9 @@ jobs:
           FIREFOX_CHANNEL: listed
           FIREFOX_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           FIREFOX_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
-        # La clave de la cuenta de servicio se acepta tal cual sale del JSON de
-        # Google (con «\n» literales): el PEM necesita saltos de línea reales.
         run: |
-          CHROME_SERVICE_ACCOUNT_PRIVATE_KEY="$(printf '%s' "$CHROME_SERVICE_ACCOUNT_PRIVATE_KEY" | sed 's/\\n/\n/g')" \
-            pnpm exec wxt submit
+          if [ -z "$FIREFOX_JWT_ISSUER" ] || [ -z "$FIREFOX_JWT_SECRET" ]; then
+            echo "::notice::Sin AMO_JWT_ISSUER y AMO_JWT_SECRET: esta versión no se envía a Firefox Add-ons."
+            exit 0
+          fi
+          pnpm exec wxt submit

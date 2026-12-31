@@ -8,7 +8,9 @@ Las correcciones de seguridad se aplican a la versión más reciente publicada. 
 
 No publiques vulnerabilidades en incidencias, debates ni pull requests públicos.
 
-Comunica el problema de forma privada a las personas responsables del repositorio mediante los canales de contacto disponibles en el perfil del proyecto.
+Comunica el problema de forma privada con [este formulario de GitHub](https://github.com/cristiancastineiras/M365CopilotVSCode/security/advisories/new). Sólo lo ven las personas responsables del repositorio.
+
+_English: please report vulnerabilities privately through [this GitHub form](https://github.com/cristiancastineiras/M365CopilotVSCode/security/advisories/new), never in a public issue._
 
 Incluye, cuando sea posible:
 
@@ -32,6 +34,14 @@ Las personas responsables del proyecto intentarán:
 5. Reconocer a la persona informante si lo solicita y resulta apropiado.
 
 Evita divulgar públicamente la vulnerabilidad hasta que exista una corrección o se acuerde una fecha de publicación.
+
+## Comprobar una descarga
+
+Los archivos de cada release se compilan en GitHub Actions a partir del código de este repositorio y, desde la 4.2.1, van firmados con su procedencia. Para comprobar uno:
+
+```bash
+gh attestation verify <archivo> --repo cristiancastineiras/M365CopilotVSCode
+```
 
 ## Uso responsable
 

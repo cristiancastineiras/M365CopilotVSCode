@@ -82,6 +82,12 @@ compilación de los tres paquetes. En las pull requests, además, una revisión 
 las dependencias avisa si el cambio introduce una con una vulnerabilidad alta o
 crítica.
 
+Antes de instalar nada, el CI busca código oculto o que se ejecute solo
+(`node scripts/check-supply-chain.mjs`, que también puedes pasar en local):
+caracteres invisibles, binarios, código ofuscado, scripts de instalación,
+dependencias de fuera del registro de npm y actions sin fijar a un commit. Si tu
+cambio necesita algo de eso, explica por qué en la pull request.
+
 Las dependencias las mantiene **Dependabot** (`.github/dependabot.yml`), que
 abre solo las pull requests de actualización:
 
@@ -90,7 +96,7 @@ abre solo las pull requests de actualización:
   otra con las de desarrollo.
 - Las subidas mayores llegan sueltas, una por dependencia, para leer sus notas.
 - Las actions de `.github/workflows` se actualizan igual.
-- Una versión recién publicada espera unos días antes de proponerse.
+- Una versión recién publicada espera una semana antes de proponerse.
 
 Para aceptar una: comprueba que el CI está en verde, lee las notas de la versión
 si es una subida mayor y fusiónala. No necesita changeset; si actualiza una
@@ -111,7 +117,7 @@ Para cambios amplios o incompatibles, abre primero una propuesta para acordar el
 
 ## Seguridad
 
-No publiques vulnerabilidades explotables en incidencias públicas. Comunícalas de forma privada a las personas responsables del repositorio.
+No publiques vulnerabilidades explotables en incidencias públicas. Comunícalas de forma privada, como explica la [política de seguridad](./SECURITY.md).
 
 ## Licencia
 

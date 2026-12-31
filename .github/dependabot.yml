@@ -10,8 +10,9 @@
 #     otra con las de desarrollo (tsdown, oxlint, turbo, typescript…).
 #   - Las subidas «major» llegan sueltas, una PR por dependencia, porque son
 #     las que pueden romper cosas y conviene leer sus notas una a una.
-#   - Una versión recién publicada espera unos días (`cooldown`) antes de
-#     proponerse: si la retiran o traía un error, ni llega a abrirse la PR.
+#   - Una versión recién publicada espera una semana (`cooldown`) antes de
+#     proponerse: si la retiran, traía un error o era maliciosa, ni llega a
+#     abrirse la PR.
 #   - Los avisos de seguridad saltan aparte, al momento y sin esperar al lunes
 #     (se activan en Settings → Code security → Dependabot security updates).
 version: 2
@@ -41,8 +42,7 @@ updates:
       prefix: "chore(deps)"
       prefix-development: "chore(deps-dev)"
     cooldown:
-      default-days: 3
-      semver-major-days: 7
+      default-days: 7
     # `@types/vscode` va atado a `engines.vscode` (extensiones/vscode): vsce se
     # niega a empaquetar si los tipos son más nuevos que el VS Code mínimo, y
     # subir ese mínimo deja fuera a quien use una versión anterior. Se sube a
@@ -61,7 +61,8 @@ updates:
           - minor
           - patch
 
-  # Las actions de .github/workflows (checkout, setup-node, gh-release…).
+  # Las actions de .github/workflows (checkout, setup-node…). Van fijadas a un
+  # commit; Dependabot cambia a la vez el commit y la versión del comentario.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
@@ -75,7 +76,7 @@ updates:
     commit-message:
       prefix: "chore(ci)"
     cooldown:
-      default-days: 3
+      default-days: 7
     groups:
       github-actions:
         patterns:
