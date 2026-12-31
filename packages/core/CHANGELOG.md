@@ -1,5 +1,13 @@
 # @m365copilot/core
 
+## 4.2.1
+
+### Patch Changes
+
+- 43f8be5: Answers no longer come out twice (#63, #53).
+
+  Since mid-December the service empties a message and sends it again, and at the end it sends a cleaned-up copy of the whole text. The extension took each copy for new text: answers came out two or three times, and the tool calls of the agent were reported as cut off and did not run. It now follows each message as it changes and only adds what is new. Thanks to @jvalenzuelasanz, who found the conflicting copies (#65).
+
 ## 4.2.0
 
 ### Patch Changes
@@ -87,7 +95,7 @@
     añade la traza (`Error: … at serviceResultError (client.ts:357)…`) tras el
     motivo; sólo queda el mensaje.
   - **Mensajes más claros:** fuera los códigos (`PerUserThrottled`, `401
-Unauthorized`, `403 Forbidden`, `429`, el código de cierre del socket) y la
+    Unauthorized`, `403 Forbidden`, `429`, el código de cierre del socket) y la
     cita repetida del servidor cuando el mensaje ya explica lo que pasa (límite de
     peticiones, cuota, licencia). Los códigos siguen en el error y en la traza del
     modo debug profundo.

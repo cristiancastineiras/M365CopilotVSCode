@@ -1,5 +1,22 @@
 # m365-copilot-vscode-extension
 
+## 4.2.1
+
+### Patch Changes
+
+- cd7aea2: The browser extension is no longer in the Chrome Web Store. A copy installed from there no longer gets updates: remove it.
+
+  - On Chrome and Edge, use the Tampermonkey userscript, which does the same job and updates itself, or load the `.zip` of the release by hand.
+  - On Firefox nothing changes: it is still in Firefox Add-ons.
+  - The walkthrough and the guides explain each step, including the **Allow User Scripts** permission that Tampermonkey needs.
+
+- 9210ccb: Every dependency is up to date, with no known vulnerabilities. Of the ones that had any, only `ws`, the WebSocket library, travels inside the VS Code extension: a server could have used them to freeze it or crash it.
+
+  Every file of a release is now signed with its build provenance. To check that a download was built from this source: `gh attestation verify <file> --repo cristiancastineiras/M365CopilotVSCode`.
+
+- Updated dependencies [43f8be5]
+  - @m365copilot/core@4.2.1
+
 ## 4.2.0
 
 ### Minor Changes

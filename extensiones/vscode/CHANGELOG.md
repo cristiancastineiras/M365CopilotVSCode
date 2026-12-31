@@ -1,5 +1,27 @@
 # m365-copilot-vscode
 
+## 4.2.1
+
+### Patch Changes
+
+- 43f8be5: Answers no longer come out twice (#63, #53).
+
+  Since mid-December the service empties a message and sends it again, and at the end it sends a cleaned-up copy of the whole text. The extension took each copy for new text: answers came out two or three times, and the tool calls of the agent were reported as cut off and did not run. It now follows each message as it changes and only adds what is new. Thanks to @jvalenzuelasanz, who found the conflicting copies (#65).
+
+- cd7aea2: The browser extension is no longer in the Chrome Web Store. A copy installed from there no longer gets updates: remove it.
+
+  - On Chrome and Edge, use the Tampermonkey userscript, which does the same job and updates itself, or load the `.zip` of the release by hand.
+  - On Firefox nothing changes: it is still in Firefox Add-ons.
+  - The walkthrough and the guides explain each step, including the **Allow User Scripts** permission that Tampermonkey needs.
+
+- cd7aea2: The guide explains how to get past the `400 Bad Request` that the Copilot harness gives on networks whose proxy comes from a PAC script (#45). It is a VS Code bug, and a `NO_PROXY` environment variable works around it.
+- 9210ccb: Every dependency is up to date, with no known vulnerabilities. Of the ones that had any, only `ws`, the WebSocket library, travels inside the VS Code extension: a server could have used them to freeze it or crash it.
+
+  Every file of a release is now signed with its build provenance. To check that a download was built from this source: `gh attestation verify <file> --repo cristiancastineiras/M365CopilotVSCode`.
+
+- Updated dependencies [43f8be5]
+  - @m365copilot/core@4.2.1
+
 ## 4.2.0
 
 ### Patch Changes
@@ -133,7 +155,7 @@
     añade la traza (`Error: … at serviceResultError (client.ts:357)…`) tras el
     motivo; sólo queda el mensaje.
   - **Mensajes más claros:** fuera los códigos (`PerUserThrottled`, `401
-Unauthorized`, `403 Forbidden`, `429`, el código de cierre del socket) y la
+    Unauthorized`, `403 Forbidden`, `429`, el código de cierre del socket) y la
     cita repetida del servidor cuando el mensaje ya explica lo que pasa (límite de
     peticiones, cuota, licencia). Los códigos siguen en el error y en la traza del
     modo debug profundo.
