@@ -1111,12 +1111,16 @@ export async function streamCopilotTurn(options: {
               totalEmittedChars += add.length;
               if (add) emit(add);
             } else {
-              // Rare: the snapshot doesn't extend what we've already
-              // shown for this message (edited/replaced mid-stream) —
-              // best effort, surface the new text as-is.
-              knownMessageText.set(id, text);
-              totalEmittedChars += text.length;
-              emit(text);
+              // The service can send a final snapshot that differs from
+              // already-streamed deltas. Appending it duplicates a tool call
+              // and can inject corrupted SEARCH blocks (P2 regression).
+              // Keep the emitted stream authoritative until we support
+              // explicit replacement updates in StreamCallbacks.
+              debug(scope, "ignored conflicting bot snapshot", () => ({
+                messageId: id,
+                streamedChars: known.length,
+                snapshotChars: text.length,
+              }));
             }
           },
           onComplete: () => succeed(),
