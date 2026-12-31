@@ -302,6 +302,7 @@ export class M365CopilotProvider implements vscode.LanguageModelChatProvider, vs
         held.flush();
         throw error;
       }
+      if (toolsOffered) debug(scope, `tool decoder: ${toolDecoder.trace}`);
       toolDecoder.finish();
       return { held, prose, called, remoteWork };
     };

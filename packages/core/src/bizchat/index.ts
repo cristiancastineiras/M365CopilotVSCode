@@ -16,6 +16,7 @@
  *   profile         parsing what the user pastes into a profile
  *   throttle        backing off when M365 Copilot limits an account
  *   repetitionGuard cutting a model that loops
+ *   turnText        what is new in each frame, whatever the service repeats
  *   logger          the log sink and the deep-debug trace
  *   i18n            the messages of this layer and the engine apps build on
  */
@@ -28,6 +29,7 @@ export * from "./repetitionGuard";
 export * from "./throttle";
 export * from "./toolCatalog";
 export * from "./toolProtocol";
+export * from "./turnText";
 export {
   bizChatLocale,
   coreMessageKeys,

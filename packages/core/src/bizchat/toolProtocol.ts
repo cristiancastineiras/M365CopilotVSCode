@@ -231,6 +231,10 @@ export class ToolCallDecoder {
   private fenceLines: string[] = [];
   private fenceDepth = 0;
   private inSearchReplace = false;
+  /** Blocks of a tool the reply opened, and how many of them closed. */
+  private opened = 0;
+  private closed = 0;
+  private fired = 0;
 
   // State while collecting <m365_block> sections for a call whose text
   // fields were "@@block:ID@@" placeholders (m365_apply_edits).
@@ -304,6 +308,12 @@ export class ToolCallDecoder {
     this.collectedBlocks.clear();
     this.currentBlockId = null;
     if (this.mode === "scan" || this.mode === "collecting-blocks") this.mode = "passthrough";
+  }
+
+  /** What the decoder saw, for the deep trace: no arguments and no text of the reply. */
+  get trace(): string {
+    const inside = this.fenceCall ? `, still inside "${this.fenceCall.name}"` : "";
+    return `${this.received} chars, tool blocks opened ${this.opened}, closed ${this.closed}, calls ${this.fired}${inside}`;
   }
 
   /** Prose reaching the user, noted so that code in the answer is not read as a call. */
@@ -401,6 +411,11 @@ export class ToolCallDecoder {
       // shortcut: a new file with unnamed ``` pairs inside closes early; the prompt
       // asks for a longer fence then, and the result is under review anyway.
       if (fence[2]) {
+        // ``````edit: this block's end stuck to the start of the same one, sent again.
+        const again =
+          fence[2].toLowerCase() === open.language.toLowerCase() &&
+          (fence[1]?.length ?? 0) >= open.length * 2;
+        if (again && this.fenceDepth === 0) return true;
         this.fenceDepth += 1;
         return false;
       }
@@ -425,6 +440,7 @@ export class ToolCallDecoder {
     const body = this.fenceLines.join("\n");
     this.resetFence();
     if (!open || !fenced) return;
+    this.closed += 1;
     const spec = fenced.specs.get(open.name);
     const input =
       open.shell && fenced.shell
@@ -442,6 +458,7 @@ export class ToolCallDecoder {
     }
     this.mode = "done";
     this.buffer = "";
+    this.fired += 1;
     this.onToolCall({ name: open.name, input });
   }
 
@@ -458,7 +475,11 @@ export class ToolCallDecoder {
     }
     if (rest) this.fenceLines.push(rest);
     const spec = fenced.specs.get(open.name);
-    if (open.shell || (spec && !spec.batchEdits && !spec.editPair && !spec.body)) {
+    // A command that never closed and has another block inside is not one to guess at.
+    const runnable = open.shell
+      ? !this.fenceLines.some((line) => FENCE_LINE.test(line))
+      : spec && !spec.batchEdits && !spec.editPair && !spec.body;
+    if (runnable) {
       this.fireFence();
       if (this.mode === "done") return;
     } else {
@@ -512,6 +533,7 @@ export class ToolCallDecoder {
       this.buffer = this.buffer.slice(fence.bodyStart);
       this.fenceCall = fence;
       this.fenceLines = [];
+      this.opened += 1;
       this.mode = "collecting-fence";
       return true;
     }
@@ -588,6 +610,7 @@ export class ToolCallDecoder {
     if (needed.length === 0) {
       this.mode = "done";
       this.buffer = "";
+      this.fired += 1;
       this.onToolCall(call);
       return;
     }
@@ -641,6 +664,7 @@ export class ToolCallDecoder {
       this.pendingCall = null;
       this.mode = "done";
       this.buffer = "";
+      this.fired += 1;
       this.onToolCall(call);
       return false;
     }

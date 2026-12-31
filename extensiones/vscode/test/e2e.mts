@@ -54,6 +54,7 @@ import {
   renderCallFor,
   NEAR_OUTPUT_LIMIT_CHARS,
   OUTPUT_LIMIT_CHARS,
+  TurnText,
   ToolCallDecoder,
   buildToolCatalog,
   buildToolProtocolInstructions,
@@ -2562,7 +2563,7 @@ async function testMultiMessageToolCall() {
   decoder.finish();
   server.close();
 
-  assert.equal(text.join(""), "Voy a buscar el archivo.");
+  assert.equal(text.join("").trimEnd(), "Voy a buscar el archivo.");
   assert.deepEqual(calls, [{ name: M365_TOOL_NAMES.readFile, input: { path: "a.ts" } }]);
   console.log(
     "  ✓ streamCopilotTurn reconciles a tool call split across two bot messages (no leaked marker)",
@@ -2594,7 +2595,12 @@ async function testConflictingFinalSnapshot() {
             send(deltaFrame("edit\nSEARCH\ndef scan_python_files(root: str) -> list[str]:\n"));
             send(deltaFrame("=======\nreplacement\n>>>>>>> REPLACE\n```"));
             // P2: server's final snapshot is shorter and loses '[str]:\n'.
-            send(botFrame({ text: "```edit\nSEARCH\ndef scan_python_files(root: str) -> list\"\"\"\n=======\nreplacement\n>>>>>>> REPLACE\n```", messageId: "p2" }));
+            send(
+              botFrame({
+                text: '```edit\nSEARCH\ndef scan_python_files(root: str) -> list"""\n=======\nreplacement\n>>>>>>> REPLACE\n```',
+                messageId: "p2",
+              }),
+            );
             send(botFrame({ messageType: "EndOfRequest" }));
           }, 5);
         }
@@ -2620,7 +2626,6 @@ async function testConflictingFinalSnapshot() {
   assert.doesNotMatch(result, /list"""/);
   console.log("  ✓ P2 conflicting final snapshot does not duplicate or corrupt streamed edit");
 }
-
 
 /** Documents the P2 mitigation's limitation: conflicting corrections are ignored. */
 async function testConflictingCorrectionSnapshot() {
@@ -2669,6 +2674,348 @@ async function testConflictingCorrectionSnapshot() {
 
   assert.equal(received.join(""), "El resultado es 42");
   console.log(" ✓ P2 mitigation documents ignored retrospective snapshot corrections");
+}
+
+/** An `update` whose cursor names message `id` and says what it reads so far (Chathub's own shape). */
+function cursorFrame(id: string, text: string, card = text) {
+  return {
+    type: 1,
+    target: "update",
+    arguments: [
+      {
+        cursor: { j: `$['${id}'].adaptiveCards[0].body[0].text`, p: -1 },
+        messages: [
+          {
+            author: "bot",
+            messageId: id,
+            text,
+            adaptiveCards: [{ body: [{ type: "TextBlock", text: card }] }],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+const EDIT_BLOCK = [
+  "```edit",
+  "path: src/scan.py",
+  "<<<<<<< SEARCH",
+  "def scan(root: str) -> list[str]:",
+  "    return []",
+  "=======",
+  "def scan(root: str) -> list[str]:",
+  "    return walk(root)",
+  ">>>>>>> REPLACE",
+  "```",
+].join("\n");
+const EDIT_CALL = {
+  name: "edit",
+  input: {
+    path: "src/scan.py",
+    old_string: "def scan(root: str) -> list[str]:\n    return []",
+    new_string: "def scan(root: str) -> list[str]:\n    return walk(root)",
+  },
+};
+
+/** What one turn's frames give the caller: the text, and the calls of a decoder with `edit` and `bash`. */
+async function playFrames(frames: readonly unknown[]) {
+  const server = await startProtocolServer((send) => {
+    for (const frame of frames) send(frame);
+    send({ type: 3, invocationId: "0" });
+  });
+  const catalog = buildToolCatalog([
+    {
+      name: "edit",
+      description: "Edit a file.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          old_string: { type: "string" },
+          new_string: { type: "string" },
+        },
+        required: ["path", "old_string", "new_string"],
+      },
+    },
+    {
+      name: "bash",
+      description: "Run a command.",
+      inputSchema: {
+        type: "object",
+        properties: { command: { type: "string" } },
+        required: ["command"],
+      },
+    },
+  ]);
+  let raw = "";
+  let prose = "";
+  const calls: unknown[] = [];
+  const decoder = new ToolCallDecoder(
+    catalog.callable,
+    (text) => (prose += text),
+    (call) => calls.push(call),
+    catalog.fenced,
+  );
+  try {
+    await streamCopilotTurn({
+      profile: makeProfile(server.port),
+      endpointBase: mockBase(server.port),
+      prompt: "PROMPT",
+      tone: null,
+      signal: new AbortController().signal,
+      callbacks: {
+        onText: (text) => {
+          raw += text;
+          decoder.push(text);
+        },
+      },
+    });
+  } finally {
+    server.close();
+  }
+  const { trace } = decoder;
+  decoder.finish();
+  return { raw, prose, calls, trace };
+}
+
+/**
+ * Since December 2026 BizChat sends a message again: a second cursor says it
+ * reads "", one delta carries all of it, and the last snapshot repeats it once
+ * more. That tripled the answers and broke every tool call (#53, #63).
+ */
+async function testRepeatedMessages() {
+  const lines = EDIT_BLOCK.split(/(?<=\n)/);
+  const streamed = [
+    cursorFrame("m1", lines[0]!.slice(0, 3)),
+    deltaFrame(lines[0]!.slice(3)),
+  ].concat(lines.slice(1).map((line) => deltaFrame(line)) as never);
+  const cleaned = EDIT_BLOCK.replaceAll("[str]:\n    ", "");
+  const variants: Record<string, unknown[]> = {
+    "sent once": streamed,
+    "sent again after an empty cursor": [
+      ...streamed,
+      cursorFrame("m1", ""),
+      deltaFrame(EDIT_BLOCK),
+    ],
+    "all three copies": [
+      ...streamed,
+      cursorFrame("m1", ""),
+      deltaFrame(EDIT_BLOCK),
+      botFrame({ messageId: "m1", text: EDIT_BLOCK }),
+    ],
+    "repeated by a delta alone": [
+      ...streamed,
+      deltaFrame(EDIT_BLOCK),
+      botFrame({ messageId: "m1", text: EDIT_BLOCK }),
+    ],
+    "a last copy without [word]:": [
+      ...streamed,
+      cursorFrame("m1", ""),
+      deltaFrame(EDIT_BLOCK),
+      botFrame({ messageId: "m1", text: cleaned }),
+    ],
+    "the last copy under another id": [
+      ...streamed,
+      botFrame({ messageId: "m9", text: EDIT_BLOCK }),
+    ],
+  };
+  for (const [name, frames] of Object.entries(variants)) {
+    const { raw, calls } = await playFrames(frames);
+    assert.equal(raw, EDIT_BLOCK, `${name}: the text arrives once`);
+    assert.deepEqual(calls, [EDIT_CALL], `${name}: the edit runs, once`);
+  }
+
+  // A short answer has no deltas before the second cursor.
+  const short = await playFrames([
+    cursorFrame("m1", "PING7"),
+    cursorFrame("m1", ""),
+    deltaFrame("PING7"),
+  ]);
+  assert.equal(short.raw, "PING7");
+
+  // Narration in one message and the call in the next: they are two paragraphs,
+  // so the shell block opens a line and counts as a call.
+  const narrated = await playFrames([
+    cursorFrame("m1", "Miro"),
+    deltaFrame(" qué hay:"),
+    cursorFrame("m2", "```"),
+    deltaFrame("bash\nls -la\n```"),
+    cursorFrame("m2", ""),
+    deltaFrame("```bash\nls -la\n```"),
+    botFrame({ messageId: "m1", text: "Miro qué hay:" }),
+  ]);
+  assert.equal(narrated.prose.trim(), "Miro qué hay:");
+  assert.deepEqual(narrated.calls, [{ name: "bash", input: { command: "ls -la" } }]);
+
+  // A message can start with the very characters the one before ended with.
+  const code = "Ejemplo:\n```js\nfoo();\n```";
+  const fences = await playFrames([
+    cursorFrame("m1", code),
+    cursorFrame("m2", "```"),
+    deltaFrame("edit\n" + lines.slice(1).join("")),
+  ]);
+  assert.equal(
+    fences.raw,
+    `${code}\n\n${EDIT_BLOCK}`,
+    "the second fence is not taken for a repeat",
+  );
+  assert.deepEqual(fences.calls, [EDIT_CALL]);
+
+  // The closing fence split in two chunks, and the same block without the last one.
+  const split = await playFrames([...streamed.slice(0, -1), deltaFrame("`"), deltaFrame("``")]);
+  assert.deepEqual(split.calls, [EDIT_CALL]);
+  const cut = await playFrames([...streamed.slice(0, -1), deltaFrame("`")]);
+  assert.deepEqual(cut.calls, []);
+  assert.match(cut.prose, /incompleta/);
+  assert.match(cut.trace, /opened 1, closed 0, calls 0, still inside "edit"/);
+  assert.doesNotMatch(cut.trace, /scan/, "the trace carries no arguments");
+  console.log(
+    "  ✓ un mensaje que BizChat reenvía (cursor vacío, delta entero, copia final) llega una sola vez",
+  );
+}
+
+function testTurnText() {
+  const notes: string[] = [];
+  const play = (steps: (turn: TurnText) => string[]) => {
+    const turn = new TurnText((what) => notes.push(what));
+    return steps(turn).join("") + turn.finish();
+  };
+
+  // The card is what the deltas extend; the message's own field can be ahead of it.
+  assert.equal(
+    play((turn) => [turn.restate("m", "", "<"), turn.delta("<notes.pdf> says"), turn.delta(" hi")]),
+    "<notes.pdf> says hi",
+  );
+  // …and is all there is when no delta follows.
+  assert.equal(
+    play((turn) => [turn.restate("m", "", "Hola")]),
+    "Hola",
+  );
+
+  // The deltas stopped short and the second pass has the rest.
+  assert.equal(
+    play((turn) => [
+      turn.restate("m", "Uno", "Uno"),
+      turn.delta(" y dos"),
+      turn.restate("m", "", ""),
+      turn.delta("Uno y dos"),
+      turn.delta(" y tres"),
+    ]),
+    "Uno y dos y tres",
+  );
+  // The second pass differs in the middle: only what follows the shown end is new.
+  const end = " y este final es igual de largo en las dos.";
+  assert.equal(
+    play((turn) => [
+      turn.restate("m", "Con [ref]: dentro," + end, ""),
+      turn.restate("m", "", ""),
+      turn.delta("Con dentro," + end + " Y algo más."),
+    ]),
+    "Con [ref]: dentro," + end + " Y algo más.",
+  );
+  // Another text in its place: nothing is lost, and it does not run into the first.
+  assert.equal(
+    play((turn) => [
+      turn.restate("m", "Voy a mirarlo.", ""),
+      turn.restate("m", "", ""),
+      turn.delta("Ya está hecho, no hacía falta."),
+    ]),
+    "Voy a mirarlo.\n\nYa está hecho, no hacía falta.",
+  );
+  // An older snapshot changes nothing, and the deltas go on after it.
+  assert.equal(
+    play((turn) => [
+      turn.snapshot("m", "abc"),
+      turn.delta("def"),
+      turn.snapshot("m", "abc"),
+      turn.delta("ghi"),
+    ]),
+    "abcdefghi",
+  );
+  assert.ok(notes.includes("the service is sending a message again"));
+
+  // Whatever way a text is cut, repeated and restated, it arrives once and whole.
+  let seed = 7;
+  const random = (below: number) => (seed = (seed * 48271) % 2147483647) % below;
+  const words = [
+    "```edit\n",
+    "path: a.ts\n",
+    "=======\n",
+    "[key]: ",
+    "foo(bar);\n",
+    "\n",
+    " ",
+    "ñandú 🙂 ",
+  ];
+  for (let round = 0; round < 3000; round += 1) {
+    const text = Array.from({ length: 1 + random(40) }, () => words[random(words.length)]).join("");
+    const turn = new TurnText();
+    let got = "";
+    const stream = (from: number) => {
+      for (let at = from; at < text.length;) {
+        const size = 1 + random(12);
+        got += turn.delta(text.slice(at, at + size));
+        at += size;
+      }
+    };
+    const head = random(Math.min(6, text.length)) + 1;
+    got += turn.restate("m", text.slice(0, head), text.slice(0, head));
+    stream(head);
+    for (let copies = random(3); copies > 0; copies -= 1) {
+      got += turn.restate("m", "", "");
+      if (random(2)) got += turn.delta(text);
+      else stream(0);
+    }
+    if (random(2)) got += turn.snapshot("m", text.replace(/\[\w+\]:\s*/g, ""));
+    if (random(2)) got += turn.snapshot("m", text);
+    got += turn.finish();
+    assert.equal(got, text, `round ${round}`);
+  }
+  console.log(
+    "  ✓ TurnText: tarjeta, segunda pasada, copias y 3000 repartos al azar dan el texto una vez",
+  );
+}
+
+/** Blocks glued to their own copy, and shell blocks left open inside another. */
+function testStuckFences() {
+  const catalog = buildToolCatalog([
+    {
+      name: "run_in_terminal",
+      description: "Run a command.",
+      inputSchema: {
+        type: "object",
+        properties: { command: { type: "string" } },
+        required: ["command"],
+      },
+    },
+  ]);
+  const decode = (text: string) => {
+    let prose = "";
+    const calls: { name: string; input: Record<string, unknown> }[] = [];
+    const decoder = new ToolCallDecoder(
+      catalog.callable,
+      (chunk) => (prose += chunk),
+      (call) => calls.push(call),
+      catalog.fenced,
+    );
+    decoder.push(text);
+    decoder.finish();
+    return { prose, calls };
+  };
+  const block = "```run_in_terminal\nls -la\n```";
+  assert.deepEqual(decode(block + block).calls, [
+    { name: "run_in_terminal", input: { command: "ls -la" } },
+  ]);
+  // A block left open inside a command: running half of it would be a guess.
+  const unbalanced = decode("```bash\nnpm i\n```bash\nnpm install\n```");
+  assert.deepEqual(unbalanced.calls, []);
+  assert.match(unbalanced.prose, /incompleta/);
+  // Without its closing fence, a plain command still runs.
+  assert.equal(decode("```bash\nls -la").calls.length, 1);
+  console.log(
+    "  ✓ un bloque pegado a su copia se lee una vez; un comando descuadrado no se ejecuta",
+  );
 }
 
 // ---- BizChat protocol: temporary chats, stop, account-level refusals --------
@@ -7362,6 +7709,9 @@ async function main() {
   await testMultiMessageToolCall();
   await testConflictingFinalSnapshot();
   await testConflictingCorrectionSnapshot();
+  await testRepeatedMessages();
+  testTurnText();
+  testStuckFences();
   await test429Retry();
   await testAuthErrorNotRetried();
   await testModelAvailability();
